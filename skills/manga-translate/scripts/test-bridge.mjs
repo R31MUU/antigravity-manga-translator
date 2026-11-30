@@ -10,6 +10,9 @@ import {
   buildExtractConfig,
   buildInlinePayload,
   buildRenderConfig,
+  findGlossaryPath,
+  flattenNestedRenderOutput,
+  resolveDefaultRenderOutput,
   packBatchSource,
   applyTranslationsToProject,
 } from './mtu-bridge.mjs';
@@ -200,6 +203,31 @@ try {
   assert.equal(renderCfg.render.remove_linebreak_punctuation, true);
   assert.equal(renderCfg.render.line_spacing, 1.08);
   assert.equal(renderCfg.render.stroke_width, 0.06);
+
+  // 6. 验证规范路径推导（原图 -> 中文翻译）、祖父目录 glossary 查找与套娃扁平化
+  const layoutRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mtu-layout-test-'));
+  try {
+    const authorDir = path.join(layoutRoot, '赤橙セイ_533769');
+    const rawWork = path.join(authorDir, '原图', 'セクスアリス222_133984378');
+    fs.mkdirSync(rawWork, { recursive: true });
+    const authorGlossary = path.join(authorDir, 'glossary.json');
+    fs.writeFileSync(authorGlossary, '{"terms":{}}', 'utf8');
+
+    assert.equal(findGlossaryPath(rawWork), authorGlossary);
+    const outDir = resolveDefaultRenderOutput(rawWork);
+    assert.equal(outDir, path.join(authorDir, '中文翻译', 'セクスアリス222_133984378-translated'));
+
+    // 模拟 manga-translator-ui 生成套娃子目录并验证自动扁平化
+    const nested = path.join(outDir, 'セクスアリス222_133984378');
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(nested, '001.png'), 'img1', 'utf8');
+    const flattened = flattenNestedRenderOutput(outDir, 'セクスアリス222_133984378');
+    assert.equal(flattened, true);
+    assert.equal(fs.existsSync(path.join(outDir, '001.png')), true);
+    assert.equal(fs.existsSync(nested), false);
+  } finally {
+    fs.rmSync(layoutRoot, { recursive: true, force: true });
+  }
 
   console.log('ALL TESTS PASSED:', { packed, applied, engine: cfgFromLocal.engine, inlineChars: inlineHit.chars });
 } finally {

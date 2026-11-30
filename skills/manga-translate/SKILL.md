@@ -25,6 +25,12 @@ description: 使用本地 manga-translator-ui（纯本地 OCR 检测、消字修
    - `download --extract`、`extract`、`apply --render` 需要加载本地 PyTorch/CUDA 模型并推理，**单篇正常耗时 30~90 秒**，期间会向 `stderr` 输出进度心跳。
    - 若当前平台的终端工具（如 Codex `exec_command` / `write_stdin`）在 10 秒后返回“仍在运行”，请每次**至少等待 25~30 秒（如 `yield_time_ms: 30000`）**静等其完成；**严禁 1 秒高频轮询，严禁在进程正常运行时读 `scripts/*.mjs` 源码、跑 `Get-Process`/`rg` 排查或重复启动命令**。
    - 触发本技能时**只读 `SKILL.md` 本身**，不要顺手把脚本源码全部读入上下文。
+9. **严格遵守统一目录规范（禁止在工作区乱建 `work/`、`outputs/` 或重复拷贝）**：
+   - 标准归档结构已由脚本内置自动处理：
+     - 原图：`Manga/<作者名>_<UID>/原图/<作品名>_<ID>/001.png ...`
+     - 熟肉：`Manga/<作者名>_<UID>/中文翻译/<作品名>_<ID>-translated/001.png ...`（已自动扁平化，无同名套娃层）
+     - 术语表：`Manga/<作者名>_<UID>/glossary.json`
+   - **除非用户明确指定自定义保存目录，否则严禁给 `pixiv-fetch.mjs` 传 `--out work`，严禁给 `mtu-bridge.mjs apply` 传 `--output outputs/...`，也严禁在渲染完成后额外拷贝一份原图或熟肉到临时 `outputs/` 目录**（直接汇报脚本生成的规范路径即可）。
 
 ---
 
@@ -80,7 +86,7 @@ node "<PIXIV>" download --series "<系列URL或ID>" --limit 5 --extract
    - **OCR 纠错**：顺手修正明显 OCR 错字、噪点符号或边缘误识别字。
    - **拟声词与噪点**：保留自然中文拟声词/氛围词；纯无意义噪点框留空字符串 `""`。
    - **横竖排与换行**：参考 `dir`（`v` 竖排 / `h` 横排）；非必要不硬插换行（引擎会自动断句缩放），仅在明确停顿时用 `\n`。
-   - **术语表维护**：仅当出现新核心专有名词/角色名时，才新建或更新作者父目录（Pixiv）或本章目录的 `glossary.json`（格式：`{ "terms": { "原文": "译文" }, "notes": [] }`）。
+   - **术语表维护**：仅当出现新核心专有名词/角色名时，才新建或更新作者根目录（`Manga/<作者名>_<UID>/glossary.json`，可直接参考脚本返回的 `glossaryPath`）或本地章节目录的 `glossary.json`（格式：`{ "terms": { "原文": "译文" }, "notes": [] }`）。
 3. 将译文写入 `<work_root>/manga_translator_work/agy_batch_translated.json`（多篇作品时在同一轮并行写入）：
    ```json
    {
@@ -104,7 +110,7 @@ node "<PIXIV>" download --series "<系列URL或ID>" --limit 5 --extract
 node "<BRIDGE>" apply --input "<workDir>" --translations "<workDir>/manga_translator_work/agy_batch_translated.json" --target-lang CHS --render
 ```
 
-- 可选参数：`--output "<自定义输出目录>"`（默认 `<workDir>-translated`）、`--export-psd`（导出分层 PSD）、省略 `--render` 仅回填工程 JSON。
+- 可选参数：`--output "<自定义输出目录>"`（**仅在用户明确指定时传入**；默认自动落入规范目录 `Manga/<作者名>_<UID>/中文翻译/<作品名>_<ID>-translated/` 或 `<workDir>-translated`）、`--export-psd`（导出分层 PSD）、省略 `--render` 仅回填工程 JSON。
 
 #### 第 4 步：简洁汇报结果
 

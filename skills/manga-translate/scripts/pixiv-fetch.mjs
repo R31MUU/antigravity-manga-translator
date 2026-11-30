@@ -26,8 +26,8 @@ const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const DEFAULT_DOWNLOAD_ROOT =
   process.platform === 'win32' && fs.existsSync('D:\\')
-    ? 'D:\\Manga\\Pixiv'
-    : path.join(os.homedir(), 'Manga', 'Pixiv');
+    ? 'D:\\Manga'
+    : path.join(os.homedir(), 'Manga');
 
 function parseArgs(argv) {
   const args = { _: [] };
@@ -130,6 +130,26 @@ export function formatPageFileName(indexZeroBased, imgUrl) {
   }
   const num = String(indexZeroBased + 1).padStart(3, '0');
   return `${num}${ext}`;
+}
+
+export function buildWorkPaths(outRoot, detail) {
+  const authorFolder = `${sanitizeName(detail.userName || 'author', 40)}_${detail.userId}`;
+  const workFolder = `${sanitizeName(detail.title || 'work', 50)}_${detail.id}`;
+  const authorDir = path.join(outRoot, authorFolder);
+  const rawRoot = path.join(authorDir, '原图');
+  const translatedRoot = path.join(authorDir, '中文翻译');
+  const workDir = path.join(rawRoot, workFolder);
+  const expectedOutputDir = path.join(translatedRoot, `${workFolder}-translated`);
+  return {
+    authorFolder,
+    workFolder,
+    authorDir,
+    rawRoot,
+    translatedRoot,
+    workDir,
+    expectedOutputDir,
+    glossaryPath: path.join(authorDir, 'glossary.json'),
+  };
 }
 
 function detectWindowsSystemProxy() {
@@ -538,10 +558,8 @@ async function cmdDownload(args) {
       continue;
     }
 
-    const authorFolder = `${sanitizeName(detail.userName || 'author', 40)}_${detail.userId}`;
-    const workFolder = `${id}_${sanitizeName(detail.title || 'work', 50)}`;
-    const authorDir = path.join(outRoot, authorFolder);
-    const workDir = path.join(authorDir, workFolder);
+    const paths = buildWorkPaths(outRoot, detail);
+    const { authorDir, workDir, expectedOutputDir, glossaryPath } = paths;
     fs.mkdirSync(workDir, { recursive: true });
 
     const targetPages = pages.slice(0, maxPagesPerWork);
@@ -599,6 +617,8 @@ async function cmdDownload(args) {
       title: detail.title,
       authorDir,
       workDir,
+      expectedOutputDir,
+      glossaryPath,
       pageCount: targetPages.length,
       downloadedCount,
       skippedPageCount,

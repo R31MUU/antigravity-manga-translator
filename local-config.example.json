@@ -7,7 +7,7 @@
   "useHybridOcr": true,
   "secondaryOcr": "mocr",
   "pixiv": {
-    "downloadDir": "D:\\Manga\\Pixiv",
+    "downloadDir": "D:\\Manga",
     "proxy": "auto",
     "phpsessid": ""
   },

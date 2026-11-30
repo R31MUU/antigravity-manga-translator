@@ -3,7 +3,9 @@
  * 离线单元测试：验证 Pixiv URL/ID 解析、目录名清洗、页码命名和脱敏逻辑
  */
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import {
+  buildWorkPaths,
   parsePixivTarget,
   sanitizeName,
   formatPageFileName,
@@ -45,5 +47,12 @@ assert.equal(
   resolveProxy('http://127.0.0.1:8080', { pixiv: { proxy: 'auto' } }, {}, () => null),
   'http://127.0.0.1:8080'
 );
+
+// 验证统一归档目录规范：Manga -> <作者名>_<UID> -> 原图/<作品名>_<ID> 与 中文翻译/<作品名>_<ID>-translated
+const wp = buildWorkPaths('D:\\Manga', { id: '133984378', title: 'セクスアリス222', userId: '533769', userName: '赤橙セイ' });
+assert.equal(wp.authorFolder, '赤橙セイ_533769');
+assert.equal(wp.workFolder, 'セクスアリス222_133984378');
+assert.equal(wp.workDir.endsWith(path.join('赤橙セイ_533769', '原图', 'セクスアリス222_133984378')), true);
+assert.equal(wp.expectedOutputDir.endsWith(path.join('赤橙セイ_533769', '中文翻译', 'セクスアリス222_133984378-translated')), true);
 
 console.log('ALL PIXIV UNIT TESTS PASSED');

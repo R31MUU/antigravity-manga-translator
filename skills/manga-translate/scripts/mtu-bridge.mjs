@@ -345,16 +345,51 @@ function normalizeDirection(region) {
   return 'auto';
 }
 
-function findGlossaryPath(workRoot) {
+export function findGlossaryPath(workRoot) {
+  const parent = path.dirname(workRoot);
+  const grandParent = path.dirname(parent);
   const candidates = [
     path.join(workRoot, 'glossary.json'),
-    path.join(path.dirname(workRoot), 'glossary.json'),
+    path.join(parent, 'glossary.json'),
+    ...(path.basename(parent) === '原图' ? [path.join(grandParent, 'glossary.json')] : []),
     path.join(workRoot, WORK_DIR_NAME, 'glossary.json'),
   ];
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
   }
   return null;
+}
+
+export function resolveDefaultRenderOutput(absInput) {
+  const clean = absInput.replace(/[\\/]+$/, '');
+  const baseName = path.basename(clean);
+  const parentDir = path.dirname(clean);
+  if (path.basename(parentDir) === '原图') {
+    const authorDir = path.dirname(parentDir);
+    return path.join(authorDir, '中文翻译', `${baseName}-translated`);
+  }
+  return `${clean}-translated`;
+}
+
+export function flattenNestedRenderOutput(outputDir, inputBaseName) {
+  if (!outputDir || !inputBaseName) return false;
+  const nestedDir = path.join(outputDir, inputBaseName);
+  if (!fs.existsSync(nestedDir)) return false;
+  try {
+    if (!fs.statSync(nestedDir).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  for (const name of fs.readdirSync(nestedDir)) {
+    const src = path.join(nestedDir, name);
+    const dst = path.join(outputDir, name);
+    if (fs.existsSync(dst)) {
+      fs.rmSync(dst, { recursive: true, force: true });
+    }
+    fs.renameSync(src, dst);
+  }
+  fs.rmSync(nestedDir, { recursive: true, force: true });
+  return true;
 }
 
 /**
@@ -1019,7 +1054,8 @@ function cmdApply(args) {
 
     resolvedOutput = args.output
       ? path.resolve(args.output)
-      : `${absInput.replace(/[\\/]+$/, '')}-translated`;
+      : resolveDefaultRenderOutput(absInput);
+    fs.mkdirSync(resolvedOutput, { recursive: true });
 
     const logPath = path.join(applied.workRoot, WORK_DIR_NAME, 'agy_render.log');
     process.stderr.write(
@@ -1038,6 +1074,9 @@ function cmdApply(args) {
       console.error(JSON.stringify({ ok: false, stage: 'render', applied, render: renderApplied, cliRun }, null, 2));
       process.exit(1);
     }
+
+    // 消除 manga-translator-ui 自动多套一层同名目录的套娃，使图片直落 <作品名>_<ID>-translated/001.png
+    flattenNestedRenderOutput(resolvedOutput, path.basename(absInput.replace(/[\\/]+$/, '')));
   }
 
   console.log(
