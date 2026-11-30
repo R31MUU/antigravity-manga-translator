@@ -39,10 +39,10 @@ export function resolveLocalConfigPath({
 
 const LOCAL_CONFIG_PATH = resolveLocalConfigPath();
 
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.avif', '.heic', '.tif', '.tiff']);
-const WORK_DIR_NAME = 'manga_translator_work';
+export const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.avif', '.heic', '.tif', '.tiff']);
+export const WORK_DIR_NAME = 'manga_translator_work';
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = { _: [] };
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
@@ -67,7 +67,7 @@ function parseArgs(argv) {
   return args;
 }
 
-function toBool(val, defaultVal = false) {
+export function toBool(val, defaultVal = false) {
   if (val === undefined || val === null) return defaultVal;
   if (typeof val === 'boolean') return val;
   const s = String(val).trim().toLowerCase();
@@ -76,11 +76,11 @@ function toBool(val, defaultVal = false) {
   return defaultVal;
 }
 
-function naturalCompare(a, b) {
+export function naturalCompare(a, b) {
   return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 }
 
-function loadLocalConfig() {
+export function loadLocalConfig() {
   if (!fs.existsSync(LOCAL_CONFIG_PATH)) return {};
   try {
     return JSON.parse(fs.readFileSync(LOCAL_CONFIG_PATH, 'utf8'));
@@ -104,7 +104,7 @@ function isMtuDir(dir) {
   );
 }
 
-function detectMtuDir(explicitDir) {
+export function detectMtuDir(explicitDir) {
   const localCfg = loadLocalConfig();
   const directCandidates = [
     explicitDir,
@@ -153,7 +153,7 @@ function detectMtuDir(explicitDir) {
   return null;
 }
 
-function detectPython(mtuDir) {
+export function detectPython(mtuDir) {
   if (!mtuDir) return null;
   const isWin = process.platform === 'win32';
   const candidates = isWin
@@ -182,7 +182,7 @@ function detectPython(mtuDir) {
   return null;
 }
 
-function detectGpuInfo() {
+export function detectGpuInfo() {
   const res = spawnSync(
     'nvidia-smi',
     ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader'],
@@ -194,7 +194,7 @@ function detectGpuInfo() {
   return { available: false, info: null };
 }
 
-function loadBaseMtuConfig(mtuDir) {
+export function loadBaseMtuConfig(mtuDir) {
   const candidates = [
     path.join(mtuDir, 'config', 'config.json'),
     path.join(mtuDir, 'config', 'config-example.json'),
@@ -222,14 +222,20 @@ export function createExtractTempOutputDir() {
   return fs.mkdtempSync(path.join(base, 'extract-out-'));
 }
 
-export function buildMtuLocalArgs({ pyInfo, inputPath, outputPath, configPath }) {
+export function buildMtuLocalArgs({ pyInfo, inputPath, inputPaths, outputPath, configPath }) {
+  const inputs =
+    Array.isArray(inputPaths) && inputPaths.length > 0
+      ? inputPaths
+      : inputPath
+        ? [inputPath]
+        : [];
   const cmdArgs = [
     ...pyInfo.prefixArgs,
     '-m',
     'manga_translator',
     'local',
     '-i',
-    inputPath,
+    ...inputs,
     '--config',
     configPath,
     '--overwrite',
@@ -240,7 +246,7 @@ export function buildMtuLocalArgs({ pyInfo, inputPath, outputPath, configPath })
   return cmdArgs;
 }
 
-function runMtuLocal({ mtuDir, pyInfo, inputPath, outputPath, configObj, logPath }) {
+export function runMtuLocal({ mtuDir, pyInfo, inputPath, inputPaths, outputPath, configObj, logPath }) {
   const tmpDir = path.join(os.tmpdir(), 'agy-mtu-bridge');
   fs.mkdirSync(tmpDir, { recursive: true });
   const tmpCfgPath = path.join(tmpDir, `cfg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`);
@@ -249,6 +255,7 @@ function runMtuLocal({ mtuDir, pyInfo, inputPath, outputPath, configObj, logPath
   const cmdArgs = buildMtuLocalArgs({
     pyInfo,
     inputPath,
+    inputPaths,
     outputPath,
     configPath: tmpCfgPath,
   });
@@ -303,7 +310,7 @@ function resolveWorkRoot(inputPath) {
   return stat.isDirectory() ? abs : path.dirname(abs);
 }
 
-function collectProjectJsonFiles(workRoot) {
+export function collectProjectJsonFiles(workRoot) {
   const jsonDir = path.join(workRoot, WORK_DIR_NAME, 'json');
   const results = [];
 

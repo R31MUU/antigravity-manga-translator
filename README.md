@@ -40,8 +40,11 @@ Pixiv 链接 / 本地漫画目录
 - **混合 OCR 与汉化组级排版预设**：
   - 默认 `default + 48px + secondary_ocr: mocr` 混合兜底（也可自由切换 `ctd` / `mocr`）。
   - 内置开源免费漫画字体一键安装（**狮尾圆体 Medium**、**霞鹜漫黑**，或系统自带字体），支持行距、描边、自动优化换行与去除行尾冗余标点。
-- **Pixiv 一条龙 + 跨话术语统一**：支持作者主页、单篇/多篇作品、漫画系列下载；同一作者自动共享父目录 `glossary.json`。
-- **零外部 npm 依赖**：纯 Node.js ESM 原生实现，附 3 套离线单元测试。
+- **工程化大规模批处理流水线（`v1.5.0` 新增）**：
+  - 面向 **20 ~ 300+ 篇**的系列/作者全集，内置 `batch-pipeline.mjs` 实现**冷热解耦**：防风控下载、GPU 分桶 OCR/渲染（每桶 ~60 页单次加载模型，大幅削减冷启动与 8GB 显存压力）、自动 QA 门禁（拦截漏翻、缺项与假名残留）全部纯本地 0 Token 运行。
+  - 按 **12,000 字 / 450 气泡**将十几话合并为紧凑超级批次交由 Agent 批翻并滚动维护 `glossary.json`，百篇级总成本可压降 **90%+**，且所有进度持久化于 `_batch/manifest.json`，随时断点续传。
+- **规范统一归档结构**：自动整理为 `Manga/<作者名>_<UID>/{原图/<作品名>_<ID>, 中文翻译/<作品名>_<ID>-translated, glossary.json}`，无套娃子目录、无空目录残留。
+- **零外部 npm 依赖**：纯 Node.js ESM 原生实现，附 4 套离线单元测试。
 
 ---
 
@@ -105,7 +108,7 @@ node skills/manga-translate/scripts/pixiv-fetch.mjs config --clear-cookie
 - **列出作者作品**：`看看这个 Pixiv 作者最新的 10 篇漫画：https://www.pixiv.net/users/123456`
 - **单篇下载并翻译**：`下载并翻译 https://www.pixiv.net/artworks/98765432`
 - **批量短漫（更省配额）**：`把 Pixiv 作者 123456 最新的 3 篇漫画下载下来并翻译成简体中文`
-- **翻译本地漫画目录**：`把 D:\Manga\第01话 翻译成简体中文（同时导出 PSD）`
+- **大规模系列/全集工程化批翻（数十~数百篇）**：`用批处理流水线把 Pixiv 系列 https://www.pixiv.net/user/123456/series/789012 前 10 篇（或全集）下载、分桶 OCR、超级批次翻译并渲染归档`
 
 ---
 
@@ -115,6 +118,7 @@ node skills/manga-translate/scripts/pixiv-fetch.mjs config --clear-cookie
 node skills/manga-translate/scripts/test-bridge.mjs
 node skills/manga-translate/scripts/test-pixiv.mjs
 node skills/manga-translate/scripts/test-setup.mjs
+node skills/manga-translate/scripts/test-batch.mjs
 ```
 
 ---
@@ -136,9 +140,11 @@ antigravity-manga-translator/
             ├── setup-wizard.mjs     # 环境体检、跨端注册、自动装依赖与配字体脚本
             ├── mtu-bridge.mjs       # manga-translator-ui 本地批处理桥接脚本
             ├── pixiv-fetch.mjs      # Pixiv 作者/作品/系列礼貌下载脚本
+            ├── batch-pipeline.mjs   # 大规模（百篇级）分桶批处理与 QA 流水线
             ├── test-setup.mjs       # 安装向导与跨端配置寻址离线单元测试
             ├── test-bridge.mjs      # 桥接脚本离线单元测试
-            └── test-pixiv.mjs       # Pixiv 解析与代理离线单元测试
+            ├── test-pixiv.mjs       # Pixiv 解析与代理离线单元测试
+            └── test-batch.mjs       # 大规模批处理状态机、分桶与 QA 单元测试
 ```
 
 ---

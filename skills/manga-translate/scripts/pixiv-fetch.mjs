@@ -24,7 +24,7 @@ const LOCAL_CONFIG_PATH = resolveLocalConfigPath({ scriptsDir: __dirname });
 
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const DEFAULT_DOWNLOAD_ROOT =
+export const DEFAULT_DOWNLOAD_ROOT =
   process.platform === 'win32' && fs.existsSync('D:\\')
     ? 'D:\\Manga'
     : path.join(os.homedir(), 'Manga');
@@ -63,7 +63,7 @@ function toBool(val, defaultVal = false) {
   return defaultVal;
 }
 
-function sleep(ms) {
+export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
@@ -240,7 +240,7 @@ function buildCurlBaseArgs({ proxy, phpsessid, referer = 'https://www.pixiv.net/
   return args;
 }
 
-function curlGetJson(url, opts) {
+export function curlGetJson(url, opts) {
   const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
   const args = [
     ...buildCurlBaseArgs(opts),
@@ -262,16 +262,24 @@ function curlGetJson(url, opts) {
   const bodyStr = markerIdx !== -1 ? stdout.slice(0, markerIdx) : stdout;
 
   if (proc.status !== 0) {
-    throw new Error(`网络请求失败 (curl exit=${proc.status}, http=${httpCode}): ${(proc.stderr || '').trim().slice(0, 200)}`);
+    const err = new Error(`网络请求失败 (curl exit=${proc.status}, http=${httpCode}): ${(proc.stderr || '').trim().slice(0, 200)}`);
+    err.httpCode = httpCode;
+    throw err;
   }
   if (httpCode === 401 || httpCode === 403) {
-    throw new Error(`Pixiv 拒绝访问 (HTTP ${httpCode})。若为 R-18/登录可见作品，请通过 config --phpsessid 配置你自己的浏览器 PHPSESSID；若触发风控验证，请稍后重试。`);
+    const err = new Error(`Pixiv 拒绝访问 (HTTP ${httpCode})。若为 R-18/登录可见作品，请通过 config --phpsessid 配置你自己的浏览器 PHPSESSID；若触发风控验证，请稍后重试。`);
+    err.httpCode = httpCode;
+    throw err;
   }
   if (httpCode === 429) {
-    throw new Error('触发 Pixiv 频率限制 (HTTP 429)，已自动停止。请稍候几分钟再继续，或调大 --delay-ms。');
+    const err = new Error('触发 Pixiv 频率限制 (HTTP 429)，已自动停止。请稍候几分钟再继续，或调大 --delay-ms。');
+    err.httpCode = 429;
+    throw err;
   }
   if (httpCode >= 400) {
-    throw new Error(`Pixiv 返回错误状态码 HTTP ${httpCode}: ${bodyStr.slice(0, 180)}`);
+    const err = new Error(`Pixiv 返回错误状态码 HTTP ${httpCode}: ${bodyStr.slice(0, 180)}`);
+    err.httpCode = httpCode;
+    throw err;
   }
 
   let json;
@@ -287,7 +295,7 @@ function curlGetJson(url, opts) {
   return json.body;
 }
 
-function curlDownloadFile(url, destPath, opts) {
+export function curlDownloadFile(url, destPath, opts) {
   const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   const tmpPath = `${destPath}.part`;
@@ -312,7 +320,7 @@ function curlDownloadFile(url, destPath, opts) {
   return stat.size;
 }
 
-function pickUserArtworkIds(profileBody, type = 'all') {
+export function pickUserArtworkIds(profileBody, type = 'all') {
   const illustIds = Object.keys(profileBody?.illusts || {});
   const mangaIds = Object.keys(profileBody?.manga || {});
   let combined;
@@ -337,12 +345,14 @@ function pickUserArtworkIds(profileBody, type = 'all') {
   };
 }
 
-async function fetchSeriesArtworkIds(seriesId, netOpts, delayMs) {
+export async function fetchSeriesArtworkIds(seriesId, netOpts, delayMs, { maxItems = Infinity } = {}) {
   const ids = [];
+  const metaById = {};
   let page = 1;
   let title = '';
   let userId = '';
   let userName = '';
+  let totalInSeries = 0;
 
   while (true) {
     const body = curlGetJson(`https://www.pixiv.net/ajax/series/${seriesId}?p=${page}`, netOpts);
@@ -358,18 +368,32 @@ async function fetchSeriesArtworkIds(seriesId, netOpts, delayMs) {
     for (const w of pageWorks) {
       if (w.workId) ids.push(String(w.workId));
     }
-    // 拿到作者名
-    if (!userName && body?.thumbnails?.illust?.length) {
-      const first = body.thumbnails.illust[0];
-      userId = userId || String(first.userId || '');
-      userName = first.userName || '';
+    // 顺手缓存缩略图附带的元数据（标题、页数、作者名），减少大规模拉取时的额外请求
+    if (Array.isArray(body?.thumbnails?.illust)) {
+      for (const item of body.thumbnails.illust) {
+        if (!item?.id) continue;
+        const wid = String(item.id);
+        metaById[wid] = {
+          id: wid,
+          title: item.title || '',
+          pageCount: Number(item.pageCount || 0),
+          illustType: item.illustType,
+          userId: String(item.userId || ''),
+          userName: item.userName || '',
+        };
+        if (!userName && item.userName) {
+          userId = userId || String(item.userId || '');
+          userName = item.userName;
+        }
+      }
     }
     const total = Number(body?.page?.total || 0);
-    if (ids.length >= total || page >= 20) break;
+    if (total > 0) totalInSeries = total;
+    if (ids.length >= maxItems || ids.length >= total || page >= 100) break;
     page++;
     await sleep(delayMs);
   }
-  return { seriesId, title, userId, userName, ids };
+  return { seriesId, title, userId, userName, ids, total: totalInSeries || ids.length, metaById };
 }
 
 async function cmdConfig(args) {

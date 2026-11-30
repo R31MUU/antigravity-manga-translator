@@ -36,9 +36,10 @@ description: 使用本地 manga-translator-ui（纯本地 OCR 检测、消字修
 
 ## 脚本路径解析
 
-两个零外部依赖脚本均位于本 `SKILL.md` 同级的 `scripts/` 目录（即 `<本技能目录>/scripts/`）：
+三个零外部依赖脚本均位于本 `SKILL.md` 同级的 `scripts/` 目录（即 `<本技能目录>/scripts/`）：
 - 翻译桥接脚本 `<BRIDGE>`：`<本技能目录>/scripts/mtu-bridge.mjs`
 - Pixiv 下载脚本 `<PIXIV>`：`<本技能目录>/scripts/pixiv-fetch.mjs`
+- 大规模批处理流水线 `<BATCH>`：`<本技能目录>/scripts/batch-pipeline.mjs`（≥6 篇 / 整部系列 / 作者全集必用）
 
 > 脚本会自动定位共享的 `local-config.json`（插件模式优先读上层 `plugin.json` 同级；独立 Skill 模式如 `~/.agents/skills/manga-translate` 会自动共享已有配置或存至 `~/.config/manga-translator-skill/local-config.json`）。
 
@@ -118,6 +119,47 @@ node "<BRIDGE>" apply --input "<workDir>" --translations "<workDir>/manga_transl
 - 作品名称、页数、翻译气泡数、原图目录与熟肉输出目录路径；
 - 如有更新 `glossary.json`，简要列出新增术语；
 - 若连续翻多篇，提醒适时压缩/新开上下文（术语已持久化在本地 `glossary.json`）。
+
+### 场景 C：大规模批量翻译（≥6 篇 / 整部漫画系列 / 作者全集 / 本地多话目录）
+
+采用 **冷热解耦 + GPU 分桶 + 超级批次合并** 流水线（支持断点续传与自动 QA 门禁，百篇费用压降 90%+）：
+
+1. **建单规划（自动识别并跳过本地已有原图/熟肉）**：
+   ```bash
+   node "<BATCH>" plan --series "<系列URL/ID>" [--order asc] [--max-works N]
+   node "<BATCH>" plan --user "<作者URL/UID>" --type manga [--order asc] [--max-works N]
+   node "<BATCH>" plan --local-dir "<本地作者或多话目录>"
+   ```
+2. **冷路径准备（0 Token：防风控下载 + 每桶 ~60 页 GPU 分桶 OCR + 打包超级批次）**：
+   ```bash
+   node "<BATCH>" prepare --manifest "<manifest路径>"
+   ```
+   > 篇数 ≥20 时建议提示用户在本地终端后台执行 `prepare` 与 `render`，避免超长等待；可随时中断重跑自动续传。
+   > **同步工具时长上限**：`prepare` / `render` 每个 GPU 桶（~60 页）约需 2~4 分钟，超过 `run_checks` 的 180 秒上限。请用后台独立进程启动并把输出重定向到 `_batch/logs/`（Windows 示例：`powershell -NoProfile -Command "Start-Process -FilePath node -ArgumentList '<BATCH>','render','--manifest','<manifest路径>' -RedirectStandardOutput '<authorDir>\_batch\logs\render_stdout.json' -RedirectStandardError '<authorDir>\_batch\logs\render_stderr.log' -WindowStyle Hidden -PassThru"`），然后每隔 **60~120 秒**读取 `*_stderr.log` 尾部或 `status` 确认进度，严禁高频轮询。
+3. **热路径纯文本批翻（按 `super_batch_NNN.json` 逐批推进）**：
+   - 读取 `super_batch_NNN.json`（格式：`works[].pages[].t = [[id, dir, src], ...]`，已附带当前 `glossary`）。
+   - 将整批译文写入对应的 `super_batch_NNN_translated.json`：
+     ```json
+     {
+       "batchId": "super_batch_001",
+       "newTerms": { "新专有名词": "中文译名" },
+       "works": {
+         "<workId>": {
+           "001.png": { "0": "译文A", "1": "译文B" }
+         }
+       }
+     }
+     ```
+   - 执行 **QA 门禁 + 术语表合并 + 拆分回填工程 JSON**：
+     ```bash
+     node "<BATCH>" qa-unpack --manifest "<manifest路径>" --batch super_batch_001
+     ```
+     若 QA 拦截漏翻/缺项/假名残留，仅修复报错条目后重跑 `qa-unpack`。每完成 3~4 批可适时 `/compact`，通过 `node "<BATCH>" status --manifest "<manifest路径>"` 秒级续跑。
+4. **冷路径 GPU 分桶渲染并原子归档至 `中文翻译/<作品名>_<ID>-translated/`**：
+   ```bash
+   node "<BATCH>" render --manifest "<manifest路径>"
+   ```
+   - 如遇单篇故障：`node "<BATCH>" retry-failed --manifest "<manifest路径>"` 后重试对应阶段。
 
 ---
 
