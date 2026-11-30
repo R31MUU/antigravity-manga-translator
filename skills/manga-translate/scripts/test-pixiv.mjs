@@ -8,6 +8,7 @@ import {
   sanitizeName,
   formatPageFileName,
   maskSecret,
+  resolveProxy,
 } from './pixiv-fetch.mjs';
 
 assert.deepEqual(parsePixivTarget('https://www.pixiv.net/users/123456'), { kind: 'user', id: '123456' });
@@ -26,5 +27,23 @@ assert.equal(formatPageFileName(11, 'https://i.pximg.net/img-original/img/2026/0
 
 assert.equal(maskSecret('12345678_abcdef123456'), '1234***3456');
 assert.equal(maskSecret('short'), '***');
+
+// 回归验证："proxy": "auto" 应走自动检测而非字面传给 curl；"direct"/"none" 强制直连
+assert.equal(
+  resolveProxy(undefined, { pixiv: { proxy: 'auto' } }, { HTTPS_PROXY: 'http://127.0.0.1:7890' }, () => null),
+  'http://127.0.0.1:7890'
+);
+assert.equal(
+  resolveProxy('auto', { pixiv: { proxy: 'auto' } }, {}, () => 'http://127.0.0.1:7891'),
+  'http://127.0.0.1:7891'
+);
+assert.equal(
+  resolveProxy(undefined, { pixiv: { proxy: 'direct' } }, { HTTPS_PROXY: 'http://127.0.0.1:7890' }, () => 'http://127.0.0.1:7891'),
+  null
+);
+assert.equal(
+  resolveProxy('http://127.0.0.1:8080', { pixiv: { proxy: 'auto' } }, {}, () => null),
+  'http://127.0.0.1:8080'
+);
 
 console.log('ALL PIXIV UNIT TESTS PASSED');

@@ -157,17 +157,36 @@ function detectWindowsSystemProxy() {
   }
 }
 
-function resolveProxy(cliProxy, localCfg) {
+function normalizeProxyToken(value) {
+  if (value === undefined || value === null) return { mode: 'auto', value: null };
+  const s = String(value).trim();
+  if (!s || /^auto$/i.test(s)) return { mode: 'auto', value: null };
+  if (/^(none|direct|off)$/i.test(s)) return { mode: 'direct', value: null };
+  return { mode: 'explicit', value: s };
+}
+
+export function resolveProxy(
+  cliProxy,
+  localCfg,
+  env = process.env,
+  systemProxyDetector = detectWindowsSystemProxy
+) {
+  const cliParsed = normalizeProxyToken(cliProxy);
+  if (cliParsed.mode === 'direct') return null;
+  if (cliParsed.mode === 'explicit') return cliParsed.value;
+
+  const cfgParsed = normalizeProxyToken(localCfg?.pixiv?.proxy);
+  if (cfgParsed.mode === 'direct') return null;
+  if (cfgParsed.mode === 'explicit') return cfgParsed.value;
+
   return (
-    cliProxy ||
-    localCfg?.pixiv?.proxy ||
-    process.env.HTTPS_PROXY ||
-    process.env.https_proxy ||
-    process.env.HTTP_PROXY ||
-    process.env.http_proxy ||
-    process.env.ALL_PROXY ||
-    process.env.all_proxy ||
-    detectWindowsSystemProxy() ||
+    env.HTTPS_PROXY ||
+    env.https_proxy ||
+    env.HTTP_PROXY ||
+    env.http_proxy ||
+    env.ALL_PROXY ||
+    env.all_proxy ||
+    systemProxyDetector() ||
     null
   );
 }
