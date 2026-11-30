@@ -1069,8 +1069,17 @@ function printHelp() {
 `);
 }
 
-// 仅作为 CLI 直接执行时运行主入口（允许测试脚本 import 导出函数）
-if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === __filename;
+  }
+}
+
+// 仅作为 CLI 直接执行时运行主入口（允许测试脚本 import 导出函数，并兼容 symlink/junction 调用）
+if (isMainModule()) {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0];
   switch (cmd) {

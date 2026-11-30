@@ -877,7 +877,16 @@ function printHelp() {
 `);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === __filename;
+  }
+}
+
+if (isMainModule()) {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0];
   try {
