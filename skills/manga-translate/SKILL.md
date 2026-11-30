@@ -21,6 +21,10 @@ description: 使用本地 manga-translator-ui（纯本地 OCR 检测、消字修
 5. **默认纯文本，不批量看原图**：不要循环读取漫画原图。仅当某页 OCR 明显乱码且上下文无法推断，或用户明确要求看图精翻个别页时，才查看那 1~2 张图。
 6. **控制日志与安全**：桥接脚本已把完整日志写入 `manga_translator_work/agy_*.log`，切勿将完整原始日志读入上下文；严禁在对话中明文回显用户的 `PHPSESSID`。
 7. **沙盒断网快速失败（严禁乱绕浏览器）**：若 `pixiv-fetch.mjs` 因沙盒网络隔离连不上本地代理或终端联网审批超时/被拒，**立即停止并明确提示用户放行终端网络权限**（例如在 Codex 切到完全访问，或在 `~/.codex/config.toml` 中设置 `[sandbox_workspace_write]` 下的 `network_access = true`），**严禁擅自调用 `computer-use`、桌面自动化或浏览器去打开/抓取 Pixiv 页面**。
+8. **异步终端静等原则（防高频轮询爆 Token）**：
+   - `download --extract`、`extract`、`apply --render` 需要加载本地 PyTorch/CUDA 模型并推理，**单篇正常耗时 30~90 秒**，期间会向 `stderr` 输出进度心跳。
+   - 若当前平台的终端工具（如 Codex `exec_command` / `write_stdin`）在 10 秒后返回“仍在运行”，请每次**至少等待 25~30 秒（如 `yield_time_ms: 30000`）**静等其完成；**严禁 1 秒高频轮询，严禁在进程正常运行时读 `scripts/*.mjs` 源码、跑 `Get-Process`/`rg` 排查或重复启动命令**。
+   - 触发本技能时**只读 `SKILL.md` 本身**，不要顺手把脚本源码全部读入上下文。
 
 ---
 

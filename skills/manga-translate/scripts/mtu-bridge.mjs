@@ -913,6 +913,9 @@ function cmdExtract(args) {
     engineUsed = engine;
 
     const logPath = path.join(workRoot, WORK_DIR_NAME, 'agy_extract.log');
+    process.stderr.write(
+      `[mtu-bridge] local extract started (${path.basename(absInput)}, ${engine.detector}+${engine.ocr}, typically 25-90s)...\n`
+    );
     cliRun = runMtuLocal({
       mtuDir,
       pyInfo,
@@ -1019,6 +1022,9 @@ function cmdApply(args) {
       : `${absInput.replace(/[\\/]+$/, '')}-translated`;
 
     const logPath = path.join(applied.workRoot, WORK_DIR_NAME, 'agy_render.log');
+    process.stderr.write(
+      `[mtu-bridge] local render started (${path.basename(absInput)}, ${applied.updatedPages} pages, typically 25-90s)...\n`
+    );
     cliRun = runMtuLocal({
       mtuDir,
       pyInfo,

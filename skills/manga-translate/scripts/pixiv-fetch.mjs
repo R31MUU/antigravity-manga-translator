@@ -523,6 +523,7 @@ async function cmdDownload(args) {
   for (let wi = 0; wi < artworkIds.length; wi++) {
     const id = artworkIds[wi];
     if (wi > 0) await sleep(delayMs);
+    process.stderr.write(`[pixiv-fetch] (${wi + 1}/${artworkIds.length}) fetching artwork ${id} metadata...\n`);
 
     const detail = curlGetJson(`https://www.pixiv.net/ajax/illust/${id}`, netOpts);
     if (detail.illustType === 2) {
@@ -567,6 +568,7 @@ async function cmdDownload(args) {
         referer: `https://www.pixiv.net/artworks/${id}`,
       });
       downloadedCount++;
+      process.stderr.write(`[pixiv-fetch] artwork ${id} page ${pi + 1}/${targetPages.length} saved (${fileName})\n`);
     }
 
     // 写入轻量作品元信息，便于追溯出处
@@ -638,9 +640,13 @@ async function cmdDownload(args) {
           bridgeArgs.push(`--${flag}`, String(args[flag]));
         }
       }
+      process.stderr.write(
+        `[pixiv-fetch] running local OCR extract for artwork ${work.id} (${work.pageCount} pages, typically 30-90s)...\n`
+      );
       const proc = spawnSync(process.execPath, bridgeArgs, {
         encoding: 'utf8',
         maxBuffer: 16 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'inherit'],
       });
       let parsed = null;
       try {
@@ -648,7 +654,7 @@ async function cmdDownload(args) {
       } catch {
         parsed = {
           ok: false,
-          error: (proc.stderr || proc.stdout || `exit ${proc.status}`).slice(0, 600),
+          error: (proc.stdout || `mtu-bridge extract failed with exit code ${proc.status}`).slice(0, 600),
         };
       }
       work.extract = parsed;
