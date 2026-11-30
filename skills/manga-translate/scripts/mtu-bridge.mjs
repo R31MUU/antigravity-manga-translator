@@ -216,12 +216,13 @@ function loadBaseMtuConfig(mtuDir) {
   };
 }
 
-function runMtuLocal({ mtuDir, pyInfo, inputPath, outputPath, configObj, logPath }) {
-  const tmpDir = path.join(os.tmpdir(), 'agy-mtu-bridge');
-  fs.mkdirSync(tmpDir, { recursive: true });
-  const tmpCfgPath = path.join(tmpDir, `cfg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`);
-  fs.writeFileSync(tmpCfgPath, JSON.stringify(configObj, null, 2), 'utf8');
+export function createExtractTempOutputDir() {
+  const base = path.join(os.tmpdir(), 'agy-mtu-bridge');
+  fs.mkdirSync(base, { recursive: true });
+  return fs.mkdtempSync(path.join(base, 'extract-out-'));
+}
 
+export function buildMtuLocalArgs({ pyInfo, inputPath, outputPath, configPath }) {
   const cmdArgs = [
     ...pyInfo.prefixArgs,
     '-m',
@@ -230,12 +231,27 @@ function runMtuLocal({ mtuDir, pyInfo, inputPath, outputPath, configObj, logPath
     '-i',
     inputPath,
     '--config',
-    tmpCfgPath,
+    configPath,
     '--overwrite',
   ];
   if (outputPath) {
     cmdArgs.push('-o', outputPath);
   }
+  return cmdArgs;
+}
+
+function runMtuLocal({ mtuDir, pyInfo, inputPath, outputPath, configObj, logPath }) {
+  const tmpDir = path.join(os.tmpdir(), 'agy-mtu-bridge');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const tmpCfgPath = path.join(tmpDir, `cfg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`);
+  fs.writeFileSync(tmpCfgPath, JSON.stringify(configObj, null, 2), 'utf8');
+
+  const cmdArgs = buildMtuLocalArgs({
+    pyInfo,
+    inputPath,
+    outputPath,
+    configPath: tmpCfgPath,
+  });
 
   const start = Date.now();
   const proc = spawnSync(pyInfo.command, cmdArgs, {
@@ -948,17 +964,25 @@ function cmdExtract(args) {
     engineUsed = engine;
 
     const logPath = path.join(workRoot, WORK_DIR_NAME, 'agy_extract.log');
+    // 传入系统临时目录作为 -o，防止 manga-translator-ui 在原图同级自动创建空的 <作品>-translated 目录
+    const extractTempOut = createExtractTempOutputDir();
     process.stderr.write(
       `[mtu-bridge] local extract started (${path.basename(absInput)}, ${engine.detector}+${engine.ocr}, typically 25-90s)...\n`
     );
-    cliRun = runMtuLocal({
-      mtuDir,
-      pyInfo,
-      inputPath: absInput,
-      outputPath: null,
-      configObj: extractCfg,
-      logPath,
-    });
+    try {
+      cliRun = runMtuLocal({
+        mtuDir,
+        pyInfo,
+        inputPath: absInput,
+        outputPath: extractTempOut,
+        configObj: extractCfg,
+        logPath,
+      });
+    } finally {
+      try {
+        fs.rmSync(extractTempOut, { recursive: true, force: true });
+      } catch {}
+    }
 
     if (!cliRun.ok) {
       console.error(JSON.stringify({ ok: false, stage: 'extract', engine: engineUsed, cliRun }, null, 2));

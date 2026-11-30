@@ -9,7 +9,9 @@ import path from 'node:path';
 import {
   buildExtractConfig,
   buildInlinePayload,
+  buildMtuLocalArgs,
   buildRenderConfig,
+  createExtractTempOutputDir,
   findGlossaryPath,
   flattenNestedRenderOutput,
   resolveDefaultRenderOutput,
@@ -225,6 +227,26 @@ try {
     assert.equal(flattened, true);
     assert.equal(fs.existsSync(path.join(outDir, '001.png')), true);
     assert.equal(fs.existsSync(nested), false);
+
+    // 7. 验证 extract 阶段使用独立临时输出目录，不会在原图目录旁留下空 -translated 文件夹
+    const tempOut = createExtractTempOutputDir();
+    try {
+      assert.equal(fs.existsSync(tempOut), true);
+      assert.equal(tempOut.startsWith(os.tmpdir()), true);
+      const cliArgs = buildMtuLocalArgs({
+        pyInfo: { prefixArgs: [] },
+        inputPath: rawWork,
+        outputPath: tempOut,
+        configPath: path.join(os.tmpdir(), 'dummy.json'),
+      });
+      const oIdx = cliArgs.indexOf('-o');
+      assert.notEqual(oIdx, -1);
+      assert.equal(cliArgs[oIdx + 1], tempOut);
+      assert.equal(fs.existsSync(`${rawWork}-translated`), false);
+    } finally {
+      fs.rmSync(tempOut, { recursive: true, force: true });
+    }
+    assert.equal(fs.existsSync(tempOut), false);
   } finally {
     fs.rmSync(layoutRoot, { recursive: true, force: true });
   }
