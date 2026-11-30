@@ -16,11 +16,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { execSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { resolveLocalConfigPath } from './mtu-bridge.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PLUGIN_ROOT = path.resolve(__dirname, '..', '..', '..');
-const LOCAL_CONFIG_PATH = path.join(PLUGIN_ROOT, 'local-config.json');
+const LOCAL_CONFIG_PATH = resolveLocalConfigPath({ scriptsDir: __dirname });
 
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';

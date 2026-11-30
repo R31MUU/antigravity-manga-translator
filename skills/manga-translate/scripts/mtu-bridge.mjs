@@ -17,8 +17,27 @@ import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PLUGIN_ROOT = path.resolve(__dirname, '..', '..', '..');
-const LOCAL_CONFIG_PATH = path.join(PLUGIN_ROOT, 'local-config.json');
+
+export function resolveLocalConfigPath({
+  scriptsDir = __dirname,
+  env = process.env,
+  homeDir = os.homedir(),
+} = {}) {
+  if (env.MANGA_TRANSLATOR_CONFIG) {
+    return path.resolve(env.MANGA_TRANSLATOR_CONFIG);
+  }
+  const candidatePluginRoot = path.resolve(scriptsDir, '..', '..', '..');
+  if (fs.existsSync(path.join(candidatePluginRoot, 'plugin.json'))) {
+    return path.join(candidatePluginRoot, 'local-config.json');
+  }
+  const agyPluginCfg = path.join(homeDir, '.gemini', 'config', 'plugins', 'manga-translator', 'local-config.json');
+  if (fs.existsSync(agyPluginCfg)) {
+    return agyPluginCfg;
+  }
+  return path.join(homeDir, '.config', 'manga-translator-skill', 'local-config.json');
+}
+
+const LOCAL_CONFIG_PATH = resolveLocalConfigPath();
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.avif', '.heic', '.tif', '.tiff']);
 const WORK_DIR_NAME = 'manga_translator_work';

@@ -14,17 +14,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { execSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { resolveLocalConfigPath } from './mtu-bridge.mjs';
 import { resolveProxy } from './pixiv-fetch.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const SKILL_DIR = path.resolve(__dirname, '..');
 const PLUGIN_ROOT = path.resolve(__dirname, '..', '..', '..');
-const LOCAL_CONFIG_PATH = path.join(PLUGIN_ROOT, 'local-config.json');
+const LOCAL_CONFIG_PATH = resolveLocalConfigPath({ scriptsDir: __dirname });
 const BRIDGE_SCRIPT = path.join(__dirname, 'mtu-bridge.mjs');
 const PIXIV_SCRIPT = path.join(__dirname, 'pixiv-fetch.mjs');
 
 const MTU_RELEASE_API = 'https://api.github.com/repos/hgmzhn/manga-translator-ui/releases/latest';
-const DEFAULT_UA = 'antigravity-manga-translator-setup/1.3.0';
+const DEFAULT_UA = 'antigravity-manga-translator-setup/1.4.0';
 
 export const FONT_PRESETS = {
   swei: {
@@ -117,8 +119,15 @@ function detectGpu() {
     let maxCudaVersion = null;
     const summaryRes = spawnSync('nvidia-smi', [], { encoding: 'utf8', timeout: 5000 });
     if (summaryRes.status === 0 && summaryRes.stdout) {
-      const m = summaryRes.stdout.match(/CUDA Version:\s*(\d+(?:\.\d+)?)/i);
+      const m = summaryRes.stdout.match(/CUDA(?: UMD)? Version\s*:\s*(\d+(?:\.\d+)?)/i);
       if (m) maxCudaVersion = parseFloat(m[1]);
+    }
+    if (maxCudaVersion === null) {
+      const qRes = spawnSync('nvidia-smi', ['-q'], { encoding: 'utf8', timeout: 5000, maxBuffer: 4 * 1024 * 1024 });
+      if (qRes.status === 0 && qRes.stdout) {
+        const m = qRes.stdout.match(/CUDA(?: UMD)? Version\s*:\s*(\d+(?:\.\d+)?)/i);
+        if (m) maxCudaVersion = parseFloat(m[1]);
+      }
     }
     return {
       available: true,
@@ -457,6 +466,16 @@ function extractArchive(archivePath, targetDir) {
   );
 }
 
+function detectHarnesses(homeDir = os.homedir()) {
+  return {
+    antigravity: fs.existsSync(path.join(homeDir, '.gemini')),
+    agentsShared: fs.existsSync(path.join(homeDir, '.agents')),
+    codex: fs.existsSync(path.join(homeDir, '.codex')),
+    dsh: fs.existsSync(path.join(homeDir, '.dsh')),
+    claude: fs.existsSync(path.join(homeDir, '.claude')),
+  };
+}
+
 function cmdInspect(args) {
   const localCfg = loadLocalConfig();
   const proxy = resolveProxy(args.proxy, localCfg);
@@ -482,8 +501,11 @@ function cmdInspect(args) {
     stage: 'inspect',
     platform: process.platform,
     arch: process.arch,
+    skillDir: SKILL_DIR,
     pluginRoot: PLUGIN_ROOT,
+    localConfigPath: LOCAL_CONFIG_PATH,
     localConfigExists: fs.existsSync(LOCAL_CONFIG_PATH),
+    detectedHarnesses: detectHarnesses(),
     tools: {
       node: process.version,
       git: hasCommand('git'),
@@ -799,11 +821,56 @@ function cmdFinalize(args) {
   process.exit(doctorReport?.ok ? 0 : 1);
 }
 
+function cmdLinkSkill(args) {
+  const home = os.homedir();
+  const targetMap = {
+    agents: path.join(home, '.agents', 'skills', 'manga-translate'),
+    codex: path.join(home, '.codex', 'skills', 'manga-translate'),
+    dsh: path.join(home, '.dsh', 'skills', 'manga-translate'),
+    claude: path.join(home, '.claude', 'skills', 'manga-translate'),
+  };
+  const rawTarget = String(args.target || 'agents').toLowerCase();
+  const forceCopy = toBool(args.copy, false);
+  const keys = rawTarget === 'all' ? Object.keys(targetMap) : rawTarget.split(',').map((s) => s.trim()).filter(Boolean);
+  const linked = [];
+
+  for (const k of keys) {
+    const dest = targetMap[k];
+    if (!dest) {
+      throw new Error(`不支持的 --target: ${k}（可选：agents, codex, dsh, claude, all）`);
+    }
+    if (path.resolve(dest).toLowerCase() === path.resolve(SKILL_DIR).toLowerCase()) {
+      linked.push({ target: k, path: dest, method: 'already_in_place' });
+      continue;
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    if (fs.existsSync(dest)) {
+      fs.rmSync(dest, { recursive: true, force: true });
+    }
+    let method = 'copy';
+    if (!forceCopy) {
+      try {
+        fs.symlinkSync(SKILL_DIR, dest, process.platform === 'win32' ? 'junction' : 'dir');
+        method = process.platform === 'win32' ? 'junction' : 'symlink';
+      } catch {
+        fs.cpSync(SKILL_DIR, dest, { recursive: true });
+        method = 'copy_fallback';
+      }
+    } else {
+      fs.cpSync(SKILL_DIR, dest, { recursive: true });
+    }
+    linked.push({ target: k, path: dest, method, source: SKILL_DIR });
+  }
+
+  console.log(JSON.stringify({ ok: true, stage: 'link-skill', linked }, null, 2));
+}
+
 function printHelp() {
-  console.log(`setup-wizard.mjs — Antigravity 漫画翻译插件傻瓜式安装向导（零外部依赖）
+  console.log(`setup-wizard.mjs — 跨端漫画翻译技能傻瓜式安装向导（Antigravity / Codex / DeepSeek Harness / Claude Code）
 
 用法:
   node setup-wizard.mjs inspect [--proxy <代理|auto|direct>]
+  node setup-wizard.mjs link-skill [--target agents|codex|dsh|claude|all] [--copy]
   node setup-wizard.mjs install-mtu --dir <安装路径> [--mode auto|cuda|cpu] [--proxy <代理|auto|direct>] [--dry-run]
   node setup-wizard.mjs install-font --mtu-dir <安装路径> [--preset swei|lxgw|both|system] [--proxy <代理|auto|direct>]
   node setup-wizard.mjs finalize --mtu-dir <安装路径> [--font-family "Swei Gothic CJK SC"] [--use-gpu auto|true|false] [--download-dir <目录>]
@@ -817,6 +884,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     switch (cmd) {
       case 'inspect':
         cmdInspect(args);
+        break;
+      case 'link-skill':
+        cmdLinkSkill(args);
         break;
       case 'install-mtu':
         cmdInstallMtu(args);

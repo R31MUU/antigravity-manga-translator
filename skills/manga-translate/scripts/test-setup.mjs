@@ -7,6 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  resolveLocalConfigPath,
+} from './mtu-bridge.mjs';
+import {
   FONT_PRESETS,
   pickRecommendedInstallDir,
   scanExistingMtuDirs,
@@ -75,5 +78,36 @@ try {
 assert.equal(FONT_PRESETS.swei.fontFamily, 'Swei Gothic CJK SC');
 assert.equal(FONT_PRESETS.lxgw.fontFamily, 'LXGW Marker Gothic');
 assert.equal(FONT_PRESETS.system.url, null);
+
+// 5. 验证插件形态与独立 Skill 形态的配置路径寻址（支持 Antigravity / Codex / dsh / Claude Code）
+const cfgTestRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mtu-cfg-path-test-'));
+try {
+  // 5a. 整仓插件形态（存在 plugin.json）
+  const pluginRoot = path.join(cfgTestRoot, 'plugin-install');
+  const pluginScripts = path.join(pluginRoot, 'skills', 'manga-translate', 'scripts');
+  fs.mkdirSync(pluginScripts, { recursive: true });
+  fs.writeFileSync(path.join(pluginRoot, 'plugin.json'), '{"name":"manga-translator"}', 'utf8');
+  assert.equal(
+    resolveLocalConfigPath({ scriptsDir: pluginScripts, env: {}, homeDir: cfgTestRoot }),
+    path.join(pluginRoot, 'local-config.json')
+  );
+
+  // 5b. 独立 Skill 形态（~/.agents/skills/manga-translate/scripts，无 plugin.json）
+  const standaloneScripts = path.join(cfgTestRoot, '.agents', 'skills', 'manga-translate', 'scripts');
+  fs.mkdirSync(standaloneScripts, { recursive: true });
+  assert.equal(
+    resolveLocalConfigPath({ scriptsDir: standaloneScripts, env: {}, homeDir: cfgTestRoot }),
+    path.join(cfgTestRoot, '.config', 'manga-translator-skill', 'local-config.json')
+  );
+
+  // 5c. 环境变量显式覆盖
+  const customCfg = path.join(cfgTestRoot, 'custom.json');
+  assert.equal(
+    resolveLocalConfigPath({ scriptsDir: standaloneScripts, env: { MANGA_TRANSLATOR_CONFIG: customCfg }, homeDir: cfgTestRoot }),
+    path.resolve(customCfg)
+  );
+} finally {
+  fs.rmSync(cfgTestRoot, { recursive: true, force: true });
+}
 
 console.log('ALL SETUP WIZARD TESTS PASSED');
