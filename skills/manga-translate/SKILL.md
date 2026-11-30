@@ -20,6 +20,7 @@ description: 使用本地 manga-translator-ui（纯本地 OCR 检测、消字修
    - 渲染完成后直接输出精简汇报，不要为了收尾状态再单独多占一轮工具调用。
 5. **默认纯文本，不批量看原图**：不要循环读取漫画原图。仅当某页 OCR 明显乱码且上下文无法推断，或用户明确要求看图精翻个别页时，才查看那 1~2 张图。
 6. **控制日志与安全**：桥接脚本已把完整日志写入 `manga_translator_work/agy_*.log`，切勿将完整原始日志读入上下文；严禁在对话中明文回显用户的 `PHPSESSID`。
+7. **沙盒断网快速失败（严禁乱绕浏览器）**：若 `pixiv-fetch.mjs` 因沙盒网络隔离连不上本地代理或终端联网审批超时/被拒，**立即停止并明确提示用户放行终端网络权限**（例如在 Codex 切到完全访问，或在 `~/.codex/config.toml` 中设置 `[sandbox_workspace_write]` 下的 `network_access = true`），**严禁擅自调用 `computer-use`、桌面自动化或浏览器去打开/抓取 Pixiv 页面**。
 
 ---
 

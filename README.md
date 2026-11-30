@@ -80,6 +80,8 @@ node skills/manga-translate/scripts/setup-wizard.mjs finalize --mtu-dir "D:\mang
 ```
 
 > 也可参考 [local-config.example.json](local-config.example.json) 配置；其中 `"proxy": "auto"` 会自动读取环境变量与 Windows 系统代理，也可设为 `"direct"` 强制直连。
+>
+> **Codex 沙盒提示**：若在 OpenAI Codex 默认无网沙盒中下载 Pixiv 提示连不上本地代理，请将权限切至完全访问，或在 `~/.codex/config.toml` 中启用 `[sandbox_workspace_write]` 下的 `network_access = true`。
 
 ### 3. （可选）配置 Pixiv 登录 Cookie（仅需访问登录可见 / R-18 作品时）
 
