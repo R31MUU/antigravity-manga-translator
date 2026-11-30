@@ -1,0 +1,24 @@
+{
+  "mtuDir": "D:\\manga-translator-ui",
+  "targetLang": "CHS",
+  "useGpu": true,
+  "detector": "default",
+  "ocr": "48px",
+  "useHybridOcr": true,
+  "secondaryOcr": "mocr",
+  "pixiv": {
+    "downloadDir": "D:\\Manga\\Pixiv",
+    "proxy": "auto",
+    "phpsessid": ""
+  },
+  "render": {
+    "fontFamily": "Swei Gothic CJK SC",
+    "layoutMode": "balloon_fill",
+    "centerTextInBubble": true,
+    "optimizeLineBreaks": true,
+    "removeLinebreakPunctuation": true,
+    "lineSpacing": 1.08,
+    "letterSpacing": 1,
+    "strokeWidth": 0.06
+  }
+}
