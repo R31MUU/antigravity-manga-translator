@@ -4,7 +4,7 @@
  *
  * 核心设计：
  * 1. 冷热解耦：下载、GPU 分桶 OCR/渲染、QA 质检与归档全部纯本地执行（0 Token），
- *    仅超级批次纯文本翻译交由当前 Agent 处理，百篇总 Token 成本可压低 90%+。
+ *    协调进程仅在待翻、返修、阻塞或完成时向调用方提供摘要。
  * 2. Manifest 状态机 + 原子写盘 + 天然幂等：自动识别已有原图与熟肉，任意阶段可安全中断与续传。
  * 3. GPU 分桶批跑：复用 manga-translator-ui 原生多 -i 目录能力，单次加载 CUDA 模型连刷 ~60 页，
  *    将冷启动开销降低 70%+，同时按桶回收进程防止 8GB 显存泄漏。
@@ -16,6 +16,8 @@
  */
 
 import fs from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -30,11 +32,16 @@ import {
   detectGpuInfo,
   detectMtuDir,
   detectPython,
+  inspectWorkProject,
+  formatProjectIntegrityError,
+  listWorkImages,
   loadBaseMtuConfig,
   loadLocalConfig,
   naturalCompare,
   packBatchSource,
   parseArgs,
+  readBatchSource,
+  readProjectPage,
   runMtuLocal,
   toBool,
 } from './mtu-bridge.mjs';
@@ -44,8 +51,8 @@ import {
   buildWorkPaths,
   curlDownloadFile,
   curlGetJson,
+  downloadArtworkPages,
   fetchSeriesArtworkIds,
-  formatPageFileName,
   parsePixivTarget,
   pickUserArtworkIds,
   resolveProxy,
@@ -55,6 +62,23 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+export const MAX_INLINE_BATCH_CHARS = 24000;
+const WAIT_POLICY = {
+  catalog: { graceMs: 300000, pageMs: 0 },
+  dispatch: { graceMs: 60000, pageMs: 0 },
+  fetch: { graceMs: 120000, pageMs: 5000 },
+  extract: { graceMs: 90000, pageMs: 10000 },
+  render: { graceMs: 90000, pageMs: 12000 },
+};
+
+export function getOuterWaitMs(progress, now = Date.now()) {
+  const policy = Object.hasOwn(WAIT_POLICY, progress.stage) ? WAIT_POLICY[progress.stage] : WAIT_POLICY.catalog;
+  const samples = (progress.pageTimesMs || []).filter((ms) => ms > 0).slice(-5).sort((a, b) => a - b);
+  const pageMs = samples.length ? samples[Math.floor(samples.length / 2)] : policy.pageMs;
+  const remainingPages = Math.max(0, progress.remainingPages || 0);
+  const budgetMs = Math.ceil(policy.graceMs + remainingPages * pageMs * 1.5);
+  return Math.max(budgetMs, (progress.resumeAt || 0) - now);
+}
 
 export const DEFAULT_MAX_PAGES_PER_BUCKET = 60;
 export const DEFAULT_MAX_CHARS_PER_BATCH = 12000;
@@ -70,9 +94,13 @@ const STRIP_PUNCT_RE = /[\s\p{P}\p{S}・ー〜～…！？。、「」『』（�
 
 export function writeJsonAtomic(filePath, obj) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  const tmpPath = filePath + '.tmp.' + randomUUID();
   fs.writeFileSync(tmpPath, JSON.stringify(obj, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.renameSync(tmpPath, filePath);
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
 }
 
 export function loadManifest(manifestPath) {
@@ -128,24 +156,31 @@ export function writeSuperBatchAtomic(filePath, payload) {
   fs.renameSync(tmpPath, filePath);
 }
 
-export function listImageFiles(dirPath) {
-  if (!dirPath || !fs.existsSync(dirPath)) return [];
-  try {
-    return fs
-      .readdirSync(dirPath)
-      .filter((name) => {
-        const full = path.join(dirPath, name);
-        try {
-          if (!fs.statSync(full).isFile()) return false;
-        } catch {
-          return false;
-        }
-        return IMAGE_EXTS.has(path.extname(name).toLowerCase());
-      })
-      .sort(naturalCompare);
-  } catch {
-    return [];
-  }
+export const listImageFiles = listWorkImages;
+
+function normalizePageStem(fileName) {
+  const stem = path.parse(String(fileName || '')).name;
+  return process.platform === 'win32' ? stem.toLowerCase() : stem;
+}
+
+/**
+ * 逐页核对渲染成品目录是否覆盖每一张预期原图（按基名匹配，兼容 .jpg/.webp -> .png 格式转换）
+ */
+export function inspectRenderedOutput(workDir, outputDir) {
+  const rawImages = workDir ? listWorkImages(workDir) : [];
+  const outImages = outputDir ? listWorkImages(outputDir) : [];
+  const outStems = new Set(outImages.map(normalizePageStem));
+  const missingPages = rawImages.filter((img) => !outStems.has(normalizePageStem(img)));
+  const matchedPageCount = rawImages.length - missingPages.length;
+  return {
+    rawImages,
+    outImages,
+    rawPageCount: rawImages.length,
+    outputImageCount: outImages.length,
+    matchedPageCount,
+    missingPages,
+    complete: rawImages.length > 0 && missingPages.length === 0,
+  };
 }
 
 export function readGlossaryObject(glossaryPath) {
@@ -208,10 +243,68 @@ function findDirByIdSuffix(rootDir, id, suffix = '') {
   return null;
 }
 
+function makeLocalHashId(folder) {
+  const name = String(folder || '');
+  const normalized = process.platform === 'win32'
+    ? name.normalize('NFC').toLowerCase()
+    : name.normalize('NFC');
+  const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 12);
+  return `local_${hash}`;
+}
+
+function readLocalPixivMetaId(workDir) {
+  if (!workDir) return null;
+  const metaPath = path.join(workDir, 'pixiv_meta.json');
+  if (!fs.existsSync(metaPath)) return null;
+  try {
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    if (meta?.id !== undefined && meta?.id !== null && String(meta.id).trim()) {
+      return String(meta.id).trim();
+    }
+  } catch {}
+  return null;
+}
+
+export function makeLocalWorkId(folder, { collidedIds = null, workDir = null } = {}) {
+  const name = String(folder || '');
+  const metaId = readLocalPixivMetaId(workDir);
+  if (metaId && !collidedIds?.has(metaId)) {
+    const m = name.match(/_(\d+)$/);
+    const title = m && m[1] === metaId ? name.slice(0, -m[0].length) : name;
+    return { id: metaId, title };
+  }
+  const m = name.match(/_(\d+)$/);
+  if (m && !collidedIds?.has(m[1])) {
+    return { id: m[1], title: name.slice(0, -m[0].length) };
+  }
+  return { id: makeLocalHashId(name), title: name };
+}
+
+export function collectCollidedLocalIds(rawRoot, folders) {
+  const counts = new Map();
+  for (const folder of folders || []) {
+    const workDir = rawRoot ? path.join(rawRoot, folder) : null;
+    const metaId = readLocalPixivMetaId(workDir);
+    let candidate = metaId;
+    if (!candidate) {
+      const m = String(folder || '').match(/_(\d+)$/);
+      if (m) candidate = m[1];
+    }
+    if (candidate) {
+      counts.set(candidate, (counts.get(candidate) || 0) + 1);
+    }
+  }
+  const collided = new Set();
+  for (const [id, count] of counts.entries()) {
+    if (count > 1) collided.add(id);
+  }
+  return collided;
+}
+
 /**
  * 探测单篇作品在本地磁盘上的真实进度（幂等接管已有原图/OCR/熟肉）
  */
-export function detectLocalWorkState({ id, title, workDir, outputDir, rawRoot, translatedRoot, requireMeta = false }) {
+export function detectLocalWorkState({ id, title, workDir, outputDir, rawRoot, translatedRoot, requireMeta = false, expectedPageCount = 0 }) {
   let resolvedWorkDir = workDir && fs.existsSync(workDir) ? workDir : null;
   let resolvedWorkFolder = resolvedWorkDir ? path.basename(resolvedWorkDir) : null;
 
@@ -240,33 +333,52 @@ export function detectLocalWorkState({ id, title, workDir, outputDir, rawRoot, t
     }
   }
 
-  const rawImages = resolvedWorkDir ? listImageFiles(resolvedWorkDir) : [];
-  const outImages = resolvedOutputDir ? listImageFiles(resolvedOutputDir) : [];
-  const jsonFiles = resolvedWorkDir ? collectProjectJsonFiles(resolvedWorkDir) : [];
+  const rendered = inspectRenderedOutput(resolvedWorkDir, resolvedOutputDir);
+  const rawImages = rendered.rawImages;
+  const project = resolvedWorkDir
+    ? inspectWorkProject(resolvedWorkDir)
+    : {
+        rawPageCount: 0,
+        jsonCount: 0,
+        validPageCount: 0,
+        regionCount: 0,
+        missingPages: [],
+        invalidPages: [],
+        complete: false,
+      };
 
   let resolvedTitle = title || '';
   let metaPageCount = null;
+  let metaPartial = false;
+  let expectedFiles;
   if (resolvedWorkDir) {
     const metaPath = path.join(resolvedWorkDir, 'pixiv_meta.json');
     if (fs.existsSync(metaPath)) {
       try {
         const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
         if (!resolvedTitle && meta?.title) resolvedTitle = String(meta.title);
-        if (Number(meta?.pageCount) > 0) metaPageCount = Number(meta.pageCount);
+        const total = Math.max(Number(meta?.totalPageCount) || 0, Number(meta?.pageCount) || 0);
+        if (total > 0) metaPageCount = total;
+        if (meta?.partial === true) metaPartial = true;
+        if (Array.isArray(meta?.pageFiles)) expectedFiles = meta.pageFiles;
       } catch {}
     }
   }
 
+  const requiredPageCount = Math.max(metaPageCount || 0, Number(expectedPageCount) || 0);
   // pixiv_meta.json 在所有页下载完成后才写入，是可靠的下载完整性标记；
-  // Pixiv 来源（requireMeta）缺少该标记或页数不足时视为半成品，重新进入 fetch 补齐。
+  // 若元数据标记 partial=true（如曾用 --max-pages 限页下载）或页数不足总页数，均视为不完整并重新进入 fetch 补齐。
   const rawComplete =
     rawImages.length > 0 &&
-    (metaPageCount ? rawImages.length >= metaPageCount : !requireMeta);
+    !metaPartial &&
+    (!requireMeta || requiredPageCount > 0) &&
+    rawImages.length >= requiredPageCount &&
+    (!expectedFiles || expectedFiles.every((name) => rawImages.includes(name)));
 
   let status = 'planned';
-  if (rawComplete && outImages.length >= rawImages.length) {
+  if (rawComplete && rendered.complete) {
     status = 'rendered';
-  } else if (rawComplete && jsonFiles.length >= rawImages.length) {
+  } else if (rawComplete && project.complete) {
     status = 'extracted';
   } else if (rawComplete) {
     status = 'fetched';
@@ -277,9 +389,19 @@ export function detectLocalWorkState({ id, title, workDir, outputDir, rawRoot, t
     workFolder: resolvedWorkFolder,
     workDir: resolvedWorkDir,
     outputDir: resolvedOutputDir,
+    expectedPageCount: requiredPageCount,
     rawPageCount: rawImages.length,
-    renderedPageCount: outImages.length,
-    jsonCount: jsonFiles.length,
+    renderedPageCount: rendered.matchedPageCount,
+    outputImageCount: rendered.outputImageCount,
+    missingOutputPages: rendered.missingPages,
+    jsonCount: project.jsonCount,
+    validProjectPageCount: project.validPageCount,
+    projectComplete: project.complete,
+    regionCount: project.complete ? project.regionCount : 0,
+    missingProjectPages: project.missingPages,
+    invalidProjectPages: project.invalidPages,
+    rawComplete,
+    renderedComplete: rendered.complete,
     status,
   };
 }
@@ -475,6 +597,10 @@ export function evaluateSuperBatchQa({ sourceBatch, translatedBatch, glossaryTer
     ([k, v]) => typeof k === 'string' && k.trim().length >= 2 && typeof v === 'string' && v.trim().length > 0
   );
 
+  const expectedWorks = new Set((sourceBatch.works || []).map(work => String(work.w)));
+  for (const workId of Object.keys(transWorks)) {
+    if (!expectedWorks.has(workId)) errors.push({ code: 'EXTRA_WORK', workId });
+  }
   let totalRegions = 0;
 
   for (const sw of sourceBatch.works || []) {
@@ -484,26 +610,66 @@ export function evaluateSuperBatchQa({ sourceBatch, translatedBatch, glossaryTer
       errors.push({ code: 'MISSING_WORK', workId: wid, title: sw.title, message: `缺少作品 ${wid} 的译文` });
       continue;
     }
+    const workIsArray = Array.isArray(tw);
 
     const workPagesOut = [];
+    const sourcePages = sw.pages || [];
 
-    for (const sp of sw.pages || []) {
+    if (!workIsArray) {
+      const pageNames = new Set(sourcePages.map(page => page.p));
+      for (const page of Object.keys(tw)) {
+        if (!pageNames.has(page)) errors.push({ code: 'EXTRA_PAGE', workId: wid, page });
+      }
+    }
+    if (workIsArray && tw.length > sourcePages.length) {
+      errors.push({ code: 'EXTRA_PAGE', workId: wid, expected: sourcePages.length, received: tw.length });
+    }
+
+    for (let pageIdx = 0; pageIdx < sourcePages.length; pageIdx++) {
+      const sp = sourcePages[pageIdx];
       const pageName = sp.p;
-      const tp = tw[pageName];
+      const tp = workIsArray ? tw[pageIdx] : tw[pageName];
       if (!tp || typeof tp !== 'object') {
         errors.push({ code: 'MISSING_PAGE', workId: wid, page: pageName, message: `作品 ${wid} 缺少页 ${pageName}` });
         continue;
       }
+      const pageIsArray = Array.isArray(tp);
 
       const itemsOut = [];
+      const sourceTuples = sp.t || [];
 
-      for (const tuple of sp.t || []) {
+      if (!pageIsArray) {
+        const ids = new Set(sourceTuples.map(tuple => String(tuple[0])));
+        for (const id of Object.keys(tp)) {
+          if (!ids.has(id)) errors.push({ code: 'EXTRA_REGION', workId: wid, page: pageName, id });
+        }
+      }
+      if (pageIsArray && tp.length > sourceTuples.length) {
+        errors.push({ code: 'EXTRA_REGION', workId: wid, page: pageName, expected: sourceTuples.length, received: tp.length });
+      }
+
+      for (let tupleIdx = 0; tupleIdx < sourceTuples.length; tupleIdx++) {
+        const tuple = sourceTuples[tupleIdx];
         const [regionId, , rawSrc] = tuple;
         const src = String(rawSrc ?? '');
         totalRegions++;
 
-        const keyStr = String(regionId);
-        if (!Object.prototype.hasOwnProperty.call(tp, keyStr) && !Object.prototype.hasOwnProperty.call(tp, regionId)) {
+        let hasDst = false;
+        let rawDst;
+        if (pageIsArray) {
+          hasDst = tupleIdx < tp.length && tp[tupleIdx] !== undefined;
+          rawDst = tp[tupleIdx];
+        } else {
+          const keyStr = String(regionId);
+          if (Object.prototype.hasOwnProperty.call(tp, keyStr)) {
+            hasDst = true;
+            rawDst = tp[keyStr];
+          } else if (Object.prototype.hasOwnProperty.call(tp, regionId)) {
+            hasDst = true;
+            rawDst = tp[regionId];
+          }
+        }
+        if (!hasDst) {
           errors.push({
             code: 'MISSING_REGION',
             workId: wid,
@@ -515,7 +681,6 @@ export function evaluateSuperBatchQa({ sourceBatch, translatedBatch, glossaryTer
           continue;
         }
 
-        const rawDst = Object.prototype.hasOwnProperty.call(tp, keyStr) ? tp[keyStr] : tp[regionId];
         if (typeof rawDst !== 'string') {
           errors.push({
             code: 'INVALID_DST_TYPE',
@@ -646,7 +811,7 @@ export function summarizeManifest(manifest) {
   const batchList = Object.values(manifest.superBatches || {}).sort((a, b) =>
     naturalCompare(a.batchId, b.batchId)
   );
-  const pendingBatches = batchList.filter((b) => b.status !== 'applied');
+  const pendingBatches = batchList.filter((b) => b.status !== 'applied' && b.status !== 'apply_failed');
   const failedWorks = (manifest.works || [])
     .filter((w) => String(w.status).startsWith('failed_') || w.status === 'qa_rejected')
     .map((w) => ({ id: w.id, title: w.title, status: w.status, error: w.error || null }));
@@ -677,12 +842,151 @@ export function summarizeManifest(manifest) {
 // 阶段 1：plan — 建单规划 & 增量扫描本地已有目录
 // ---------------------------------------------------------------------------
 
-async function cmdPlan(args) {
+export function parseRangeArg(rangeRaw) {
+  if (rangeRaw === undefined || rangeRaw === null || rangeRaw === '') return null;
+  const text = String(rangeRaw).trim();
+  const match = text.match(/^(\d+)(?:\s*[-:~]\s*(\d+))?$/);
+  if (!match) {
+    throw new Error(`无效的 --range 参数: ${rangeRaw}（示例: 1-30 或 15）`);
+  }
+  const start = Number(match[1]);
+  const end = match[2] !== undefined ? Number(match[2]) : start;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
+    throw new Error(`--range 范围必须为正整数且起始不大于结束: ${rangeRaw}`);
+  }
+  return { startIndex: start - 1, maxWorks: end - start + 1, start, end };
+}
+
+export function parseArtworkIdsFromText(rawText, { allowShortPlain = false } = {}) {
+  const text = String(rawText || '').trim();
+  if (!text) return [];
+  const ids = [];
+  const seen = new Set();
+  const pushId = (val) => {
+    const id = String(val || '').trim();
+    if (!/^\d+$/.test(id) || seen.has(id)) return;
+    seen.add(id);
+    ids.push(id);
+  };
+
+  if (text.startsWith('[') || text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text);
+      const list = Array.isArray(parsed)
+        ? parsed
+        : (Array.isArray(parsed?.artworks) ? parsed.artworks
+          : (Array.isArray(parsed?.missing) ? parsed.missing
+            : (Array.isArray(parsed?.items) ? parsed.items
+              : (Array.isArray(parsed?.works) ? parsed.works : null))));
+      if (list) {
+        for (const item of list) {
+          if (typeof item === 'string' || typeof item === 'number') {
+            const target = parsePixivTarget(String(item), 'artwork');
+            pushId(target?.kind === 'artwork' ? target.id : String(item));
+          } else if (item && typeof item === 'object' && item.id !== undefined) {
+            pushId(item.id);
+          }
+        }
+        return ids;
+      }
+    } catch {
+      // 非 JSON，回退逐行文本解析
+    }
+  }
+
+  const structuredIds = [];
+  const structuredSeen = new Set();
+  const pushStructured = (val) => {
+    const id = String(val || '').trim();
+    if (!/^\d+$/.test(id) || structuredSeen.has(id)) return;
+    structuredSeen.add(id);
+    structuredIds.push(id);
+  };
+
+  const fallbackLines = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+
+    // 1) 单行显式逗号/空白分隔纯 ID 或 URL（如 --artworks "150514738,150174657"）
+    if (allowShortPlain) {
+      const tokens = line.split(/[,\s;，]+/).filter(Boolean);
+      if (tokens.length > 0 && tokens.every((tok) => {
+        const t = parsePixivTarget(tok, 'artwork');
+        return t && t.kind === 'artwork';
+      })) {
+        for (const tok of tokens) {
+          pushStructured(parsePixivTarget(tok, 'artwork').id);
+        }
+        continue;
+      }
+    }
+
+    // 2) 优先匹配 Pixiv 作品 URL
+    const urlMatches = [...line.matchAll(/pixiv\.net\/(?:[a-z]{2}\/)?artworks\/(\d+)/gi)];
+    if (urlMatches.length > 0) {
+      for (const m of urlMatches) pushStructured(m[1]);
+      continue;
+    }
+
+    // 3) 剥离行首编号（如 "001. " / "12) " / "3、"），防止把序号误判为作品 ID
+    const numberedMatch = line.match(/^\d{1,5}\s*[.)、]\s*(.+)$/);
+    const body = numberedMatch ? numberedMatch[1].trim() : line;
+    if (!body) continue;
+
+    // 4) 匹配 [150514738] 或 ID: 150514738 / id=150514738 或 "003. 144264423 ..."
+    const bracketMatch = body.match(/^\[(\d+)\]/);
+    if (bracketMatch) {
+      pushStructured(bracketMatch[1]);
+      continue;
+    }
+    const labeledMatch = body.match(/\b(?:id|artwork|illust)\s*[:=#]\s*(\d+)/i);
+    if (labeledMatch) {
+      pushStructured(labeledMatch[1]);
+      continue;
+    }
+    if (numberedMatch) {
+      const leadingId = body.match(/^(\d{5,})(?:$|[\s|,\t\]）)])/);
+      if (leadingId) {
+        pushStructured(leadingId[1]);
+        continue;
+      }
+    }
+
+    fallbackLines.push(body);
+  }
+
+  // 一旦存在结构化作品条目，直接返回，避免把无 # 注释的页眉/说明行（如 Pixiv UID 533769）误判为作品 ID
+  if (structuredIds.length > 0) {
+    return structuredIds;
+  }
+
+  // 5) 兜底：纯 ID 列表（无任何结构化标记时），排除作者主页/UID 说明行
+  for (const body of fallbackLines) {
+    if (/pixiv\.net\/(?:[a-z]{2}\/)?users\/\d+/i.test(body) || /\bUID\b/i.test(body)) {
+      continue;
+    }
+    if (/^\d+$/.test(body)) {
+      pushId(body);
+      continue;
+    }
+    const standalone = body.match(/(?:^|[\s|,\t])(\d{5,})(?:$|[\s|,\t\]）)])/);
+    if (standalone) {
+      pushId(standalone[1]);
+    }
+  }
+  return ids;
+}
+
+
+async function cmdPlan(args, claimWriter) {
   const localCfg = loadLocalConfig();
   const outRoot = path.resolve(args.out || localCfg?.pixiv?.downloadDir || DEFAULT_DOWNLOAD_ROOT);
-  const order = String(args.order || 'asc').toLowerCase() === 'desc' ? 'desc' : 'asc';
-  const startIndex = Math.max(0, Number(args['start-index'] || 0));
-  const maxWorks = args['max-works'] ? Math.max(1, Number(args['max-works'])) : Infinity;
+  const orderRaw = args.order !== undefined ? String(args.order).toLowerCase() : null;
+  const order = orderRaw === 'desc' ? 'desc' : 'asc';
+  const range = parseRangeArg(args.range);
+  const startIndex = range ? range.startIndex : Math.max(0, Number(args['start-index'] || 0));
+  const maxWorks = range ? range.maxWorks : (args['max-works'] ? Math.max(1, Number(args['max-works'])) : Infinity);
   const delayMs = Math.max(300, Number(args['delay-ms'] || 600));
 
   let sourceMeta = null;
@@ -719,13 +1023,22 @@ async function cmdPlan(args) {
       })
       .sort(naturalCompare);
 
+    const collidedLocalIds = collectCollidedLocalIds(rawRoot, subDirs);
     if (order === 'desc') subDirs.reverse();
     const sliced = subDirs.slice(startIndex, startIndex + maxWorks);
-    rawEntries = sliced.map((folder, idx) => {
-      const m = folder.match(/_(\d+)$/);
-      const id = m ? m[1] : `local_${String(idx + 1).padStart(4, '0')}`;
-      const title = m ? folder.slice(0, -m[0].length) : folder;
+    const assignedLocalIds = new Set();
+    rawEntries = sliced.map((folder) => {
       const workDir = path.join(rawRoot, folder);
+      const { id: candidateId, title } = makeLocalWorkId(folder, { collidedIds: collidedLocalIds, workDir });
+      let id = candidateId;
+      if (assignedLocalIds.has(id)) {
+        const fallbackHash = createHash('sha256')
+          .update(normalizePathForPrefixCheck(workDir))
+          .digest('hex')
+          .slice(0, 16);
+        id = `local_${fallbackHash}`;
+      }
+      assignedLocalIds.add(id);
       return {
         id,
         title,
@@ -736,6 +1049,102 @@ async function cmdPlan(args) {
       };
     });
     sourceMeta = { mode: 'local', localDir: baseDir, order, totalDiscovered: subDirs.length };
+  } else if (args.artworks || args['id-file']) {
+    const combinedIds = [];
+    const seenIds = new Set();
+    const addIds = (list) => {
+      for (const id of list) {
+        if (!seenIds.has(id)) {
+          seenIds.add(id);
+          combinedIds.push(id);
+        }
+      }
+    };
+    if (args['id-file']) {
+      const idFilePath = path.resolve(String(args['id-file']));
+      if (!fs.existsSync(idFilePath)) {
+        throw new Error(`作品清单文件不存在: ${idFilePath}`);
+      }
+      addIds(parseArtworkIdsFromText(fs.readFileSync(idFilePath, 'utf8')));
+    }
+    if (args.artworks) {
+      addIds(parseArtworkIdsFromText(String(args.artworks), { allowShortPlain: true }));
+    }
+    if (combinedIds.length === 0) {
+      throw new Error('未能从 --artworks / --id-file 解析出任何有效 Pixiv 作品 ID');
+    }
+
+    const orderedIds = orderRaw === 'desc' ? [...combinedIds].reverse() : [...combinedIds];
+    const slicedIds = orderedIds.slice(startIndex, startIndex + maxWorks);
+    if (slicedIds.length === 0) {
+      throw new Error(`切片范围内没有待处理作品（共 ${orderedIds.length} 件，startIndex=${startIndex}）`);
+    }
+
+    let userId = null;
+    let userName = null;
+    if (args['author-dir']) {
+      authorDir = path.resolve(String(args['author-dir']));
+      const folderMatch = path.basename(authorDir).match(/^(.+)_(\d+)$/);
+      if (folderMatch) {
+        userName = folderMatch[1];
+        userId = folderMatch[2];
+      }
+    }
+
+    if (!authorDir) {
+      const netOpts = {
+        proxy: resolveProxy(args.proxy, localCfg),
+        phpsessid: args.phpsessid || localCfg?.pixiv?.phpsessid || null,
+      };
+      if (args.user) {
+        const t = parsePixivTarget(args.user, 'user');
+        if (!t || t.kind !== 'user') {
+          throw new Error(`无法解析 Pixiv 作者 UID: ${args.user}`);
+        }
+        userId = String(t.id);
+        const existingAuthorDir = findDirByIdSuffix(outRoot, userId);
+        if (existingAuthorDir) {
+          authorDir = existingAuthorDir.full;
+          const m = existingAuthorDir.name.match(/^(.+)_(\d+)$/);
+          userName = m ? m[1] : 'author';
+        } else {
+          const userBody = curlGetJson(`https://www.pixiv.net/ajax/user/${userId}`, netOpts);
+          userName = userBody?.name || 'author';
+        }
+      } else {
+        const firstDetail = curlGetJson(`https://www.pixiv.net/ajax/illust/${slicedIds[0]}`, netOpts);
+        userId = String(firstDetail?.userId || 'unknown');
+        userName = firstDetail?.userName || 'author';
+      }
+      if (!authorDir) {
+        const authorFolder = `${sanitizeName(userName || 'author', 40)}_${userId || 'unknown'}`;
+        authorDir = path.join(outRoot, authorFolder);
+      }
+    }
+
+    rawRoot = path.join(authorDir, '原图');
+    translatedRoot = path.join(authorDir, '中文翻译');
+    glossaryPath = path.join(authorDir, 'glossary.json');
+
+    rawEntries = slicedIds.map((id) => ({
+      id: String(id),
+      title: '',
+      workFolder: null,
+      workDir: null,
+      outputDir: null,
+      pageCount: 0,
+    }));
+    const listHash = createHash('sha1').update(slicedIds.join(',')).digest('hex').slice(0, 8);
+    sourceMeta = {
+      mode: 'artworks',
+      userId: userId || undefined,
+      userName: userName || undefined,
+      idFile: args['id-file'] ? path.resolve(String(args['id-file'])) : undefined,
+      range: range ? `${range.start}-${range.end}` : undefined,
+      order: orderRaw || 'input',
+      listHash,
+      totalInSource: orderedIds.length,
+    };
   } else if (args.series || args.user) {
     const netOpts = {
       proxy: resolveProxy(args.proxy, localCfg),
@@ -830,20 +1239,46 @@ async function cmdPlan(args) {
       };
     }
   } else {
-    throw new Error('plan 需要提供 --series <URL/ID>、--user <URL/UID> 或 --local-dir <目录> 之一');
+    throw new Error('plan 需要提供 --series <URL/ID>、--user <URL/UID>、--artworks <ID列表>、--id-file <清单文件> 或 --local-dir <目录> 之一');
   }
 
-  const batchDir = path.join(authorDir, '_batch');
+  const authorBatchDir = path.join(authorDir, '_batch');
+  const legacyPath = path.join(authorBatchDir, 'manifest.json');
+  let batchDir = authorBatchDir;
+  if (sourceMeta.mode === 'series' && !args.manifest) {
+    let legacySeriesId;
+    if (fs.existsSync(legacyPath)) {
+      try { legacySeriesId = loadManifest(legacyPath).manifest.source?.seriesId; } catch {}
+    }
+    const seriesDir = path.join(authorBatchDir, 'series_' + sourceMeta.seriesId);
+    if (String(legacySeriesId) !== String(sourceMeta.seriesId) ||
+        fs.existsSync(path.join(seriesDir, 'manifest.json'))) {
+      batchDir = seriesDir;
+    }
+  } else if (sourceMeta.mode === 'artworks' && !args.manifest) {
+    batchDir = path.join(authorBatchDir, 'artworks_' + sourceMeta.listHash);
+  }
   const manifestPath = args.manifest ? path.resolve(String(args.manifest)) : path.join(batchDir, 'manifest.json');
+  claimWriter(manifestPath);
+  if (args.manifest && manifestPath !== legacyPath) {
+    batchDir = manifestPath + '.data';
+  }
 
   // 若已有 manifest 且未显式 --reset，保留既有 superBatches 与已完成状态
-  let existingById = new Map();
+  const existingById = new Map();
+  const existingByWorkDir = new Map();
   let existingSuperBatches = {};
+  let existingManifest;
   if (fs.existsSync(manifestPath) && !toBool(args.reset, false)) {
     try {
-      const prev = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const prev = loadManifest(manifestPath).manifest;
+      existingManifest = prev;
+      batchDir = prev.batchDir || batchDir;
       for (const pw of prev.works || []) {
         existingById.set(String(pw.id), pw);
+        if (pw.workDir) {
+          existingByWorkDir.set(normalizePathForPrefixCheck(pw.workDir), pw);
+        }
       }
       if (prev.superBatches && typeof prev.superBatches === 'object') {
         existingSuperBatches = prev.superBatches;
@@ -853,7 +1288,18 @@ async function cmdPlan(args) {
 
   const now = new Date().toISOString();
   const works = rawEntries.map((entry, idx) => {
-    const prev = existingById.get(String(entry.id));
+    let prev = existingById.get(String(entry.id)) || null;
+    if (prev && entry.workDir && prev.workDir) {
+      if (normalizePathForPrefixCheck(entry.workDir) !== normalizePathForPrefixCheck(prev.workDir)) {
+        // ID 相同但指向不同磁盘目录（如旧版切片序号 ID），视为不同作品，禁止继承状态
+        prev = null;
+      }
+    }
+    if (!prev && entry.workDir) {
+      // 兼容迁移旧版 local_0001 记录：仅当磁盘目录精确匹配时才继承状态
+      prev = existingByWorkDir.get(normalizePathForPrefixCheck(entry.workDir)) || null;
+    }
+
     const probed = detectLocalWorkState({
       id: entry.id,
       title: entry.title || prev?.title || '',
@@ -862,15 +1308,25 @@ async function cmdPlan(args) {
       rawRoot,
       translatedRoot,
       requireMeta: sourceMeta?.mode !== 'local',
+      expectedPageCount: entry.pageCount || (existingManifest?.source?.mode === sourceMeta.mode ? prev?.expectedPageCount : 0) || 0,
     });
 
-    // 状态合并：本地已渲染/已提取优先；若此前在 manifest 里是 packed/translated 且磁盘未退化则保留
-    let finalStatus = probed.status;
-    if (probed.status !== 'rendered' && prev) {
-      if (prev.status === 'translated' && probed.jsonCount > 0) finalStatus = 'translated';
-      else if (prev.status === 'packed' && probed.jsonCount > 0) finalStatus = 'packed';
-      else if (prev.status === 'qa_rejected' && probed.jsonCount > 0) finalStatus = 'qa_rejected';
+    // 若 prev 记录的目录与探测到的真实目录不一致，同样禁止跨话继承状态
+    if (prev && probed.workDir && prev.workDir &&
+        normalizePathForPrefixCheck(probed.workDir) !== normalizePathForPrefixCheck(prev.workDir)) {
+      prev = null;
     }
+
+    // 状态合并：本地已渲染优先；若此前在 manifest 里是 packed/translated/qa_rejected，必须磁盘工程仍然完整才保留
+    let finalStatus = probed.status;
+    if (probed.rawComplete && probed.status !== 'rendered' && prev && probed.projectComplete) {
+      if (prev.status === 'translated') finalStatus = 'translated';
+      else if (prev.status === 'packed') finalStatus = 'packed';
+      else if (prev.status === 'qa_rejected') finalStatus = 'qa_rejected';
+    }
+
+    const effectiveRegionCount = probed.projectComplete ? probed.regionCount : (prev?.regionCount || 0);
+    const keepBatchRef = finalStatus === 'packed' || finalStatus === 'qa_rejected';
 
     return {
       id: String(entry.id),
@@ -879,18 +1335,92 @@ async function cmdPlan(args) {
       workFolder: probed.workFolder || entry.workFolder || prev?.workFolder || null,
       workDir: probed.workDir || entry.workDir || prev?.workDir || null,
       outputDir: probed.outputDir || entry.outputDir || prev?.outputDir || null,
-      pageCount: probed.rawPageCount || entry.pageCount || prev?.pageCount || 0,
-      regionCount: prev?.regionCount || 0,
+      expectedPageCount: probed.expectedPageCount,
+      pageCount: probed.expectedPageCount || probed.rawPageCount,
+      regionCount: effectiveRegionCount,
       status: finalStatus,
-      batchId: prev?.batchId || null,
+      batchId: keepBatchRef ? (prev?.batchId || null) : (finalStatus === 'translated' || finalStatus === 'rendered' ? (prev?.batchId || null) : null),
       error: finalStatus.startsWith('failed_') ? prev?.error || null : null,
+      ...(prev?.fetch && { fetch: prev.fetch }),
+      ...(prev?.appliedSubmission && (finalStatus === 'translated' || finalStatus === 'rendered') && { appliedSubmission: prev.appliedSubmission }),
       updatedAt: now,
     };
   });
 
+  // 同步核对 superBatches 与当前 works 范围的一致性：
+  // 缩小范围、切换成员或本地 ID 迁移后，成员不完整的未完成批次必须作废，留存作品回退为 extracted 重新打包。
+  const workById = new Map(works.map((w) => [String(w.id), w]));
+  const reconciledSuperBatches = {};
+  for (const [bid, binfo] of Object.entries(existingSuperBatches || {})) {
+    if (!binfo || typeof binfo !== 'object') continue;
+    const memberIds = Array.isArray(binfo.workIds) ? binfo.workIds.map(String) : [];
+
+    if (binfo.status === 'applied') {
+      if (memberIds.some((wid) => workById.has(wid))) {
+        reconciledSuperBatches[bid] = binfo;
+      }
+      continue;
+    }
+
+    let valid = memberIds.length > 0 && binfo.status !== 'apply_failed';
+    if (valid) {
+      valid = memberIds.every((wid) => {
+        const w = workById.get(wid);
+        return Boolean(w && (w.status === 'packed' || w.status === 'qa_rejected') && w.batchId === bid);
+      });
+    }
+    if (valid) {
+      try {
+        if (!binfo.sourcePath || !fs.existsSync(binfo.sourcePath)) {
+          valid = false;
+        } else {
+          const srcDoc = JSON.parse(fs.readFileSync(binfo.sourcePath, 'utf8'));
+          const srcIds = Array.isArray(srcDoc?.works) ? srcDoc.works.map((x) => String(x.w)) : [];
+          valid =
+            srcIds.length === memberIds.length &&
+            memberIds.every((wid) => srcIds.includes(wid));
+        }
+      } catch {
+        valid = false;
+      }
+    }
+
+    if (valid) {
+      reconciledSuperBatches[bid] = binfo;
+    } else {
+      for (const wid of memberIds) {
+        const w = workById.get(wid);
+        if (w && w.batchId === bid && (w.status === 'packed' || w.status === 'qa_rejected')) {
+          w.status = 'extracted';
+          w.batchId = null;
+          w.error = null;
+          w.updatedAt = now;
+        }
+      }
+    }
+  }
+
+  for (const w of works) {
+    if (w.status === 'packed' || w.status === 'qa_rejected') {
+      const binfo = w.batchId ? reconciledSuperBatches[w.batchId] : null;
+      if (!binfo || binfo.status === 'applied' || !(binfo.workIds || []).map(String).includes(String(w.id))) {
+        w.status = 'extracted';
+        w.batchId = null;
+        w.error = null;
+        w.updatedAt = now;
+      }
+    }
+  }
+
   const manifest = {
     version: 1,
-    createdAt: fs.existsSync(manifestPath) ? undefined : now,
+    createdAt: existingManifest?.createdAt || now,
+    ...(existingManifest?.coordinator && {
+      coordinator: {
+        fetchPausedUntil: existingManifest.coordinator.fetchPausedUntil,
+        fetchedSinceCooldown: existingManifest.coordinator.fetchedSinceCooldown,
+      },
+    }),
     updatedAt: now,
     source: sourceMeta,
     authorDir,
@@ -905,35 +1435,107 @@ async function cmdPlan(args) {
       targetLang: String(args['target-lang'] || localCfg.targetLang || 'CHS').toUpperCase(),
     },
     works,
-    superBatches: existingSuperBatches,
+    superBatches: reconciledSuperBatches,
   };
-  if (!manifest.createdAt) manifest.createdAt = now;
-
   saveManifest(manifestPath, manifest);
 
-  const summary = summarizeManifest(manifest);
-  console.log(
-    JSON.stringify(
-      {
-        ok: true,
-        stage: 'plan',
-        manifestPath,
-        authorDir,
-        source: sourceMeta,
-        summary,
-      },
-      null,
-      2
-    )
-  );
+  return {
+    ok: true,
+    stage: 'plan',
+    manifestPath,
+    authorDir,
+    source: sourceMeta,
+    summary: summarizeManifest(manifest),
+  };
 }
 
 // ---------------------------------------------------------------------------
 // 阶段 2：fetch — 防风控批量采集（随机抖动 + 指数退避 + 熔断）
 // ---------------------------------------------------------------------------
 
+function beginWaitStage(manifestPath, manifest, stage, remainingPages, detail = {}) {
+  if (manifest.coordinator?.state !== 'running' || manifest.coordinator.pid !== process.pid) return;
+  const progress = { stage, startedAt: Date.now(), remainingPages, ...detail };
+  manifest.coordinator.progress = progress;
+  saveManifest(manifestPath, manifest);
+  return progress;
+}
+
+function beginGpuWait(manifestPath, manifest, stage, works, outputDir) {
+  if (manifest.coordinator?.pid !== process.pid) return;
+  const pages = works.flatMap((work) => listImageFiles(work.workDir).map((image) => [
+    work.id, image,
+  ]));
+  beginWaitStage(manifestPath, manifest, stage, pages.length, { pages, outputDir });
+}
+
+function observeWaitProgress(manifest) {
+  const state = manifest.coordinator || {};
+  let progress = state.progress;
+  if (!progress) {
+    const works = Array.isArray(manifest.works) ? manifest.works : [];
+    const pendingFetch = works.filter((work) => ['planned', 'failed_fetch'].includes(work.status));
+    const pendingExtract = works.filter((work) => ['fetched', 'failed_extract'].includes(work.status));
+    const pendingRender = works.filter((work) => ['translated', 'failed_render'].includes(work.status));
+    if (pendingFetch.length > 0) {
+      const remainingPages = pendingFetch.reduce((sum, work) => sum + (work.pageCount || 1), 0);
+      progress = { stage: 'fetch', remainingPages };
+    } else if (pendingExtract.length > 0) {
+      const remainingPages = pendingExtract.reduce((sum, work) => sum + (work.pageCount || 1), 0);
+      progress = { stage: 'extract', remainingPages };
+    } else if (pendingRender.length > 0) {
+      const remainingPages = pendingRender.reduce((sum, work) => sum + (work.pageCount || 1), 0);
+      progress = { stage: 'render', remainingPages };
+    } else {
+      progress = { stage: 'dispatch' };
+    }
+  }
+  if (progress.stage === 'fetch' && state.fetchPausedUntil > (progress.resumeAt || 0)) {
+    return { ...progress, resumeAt: state.fetchPausedUntil };
+  }
+  if (!progress.pages?.length) return progress;
+
+  const works = new Map(manifest.works.map((work) => [work.id, work]));
+  const outputs = new Map();
+  const completed = [];
+  for (const [workId, page] of progress.pages) {
+    const work = works.get(workId);
+    if (!outputs.has(workId)) {
+      const dir = progress.outputDir && path.join(progress.outputDir, path.basename(work.workDir));
+      const files = dir
+        ? listImageFiles(dir).map((file) => [path.parse(file).name, path.join(dir, file)])
+        : collectProjectJsonFiles(work.workDir).map((file) => [path.basename(file, '_translations.json'), file]);
+      outputs.set(workId, new Map(files));
+    }
+    const file = outputs.get(workId).get(path.parse(page).name);
+    const stat = file && fs.statSync(file, { throwIfNoEntry: false });
+    let complete = stat?.size > 0 && stat.mtimeMs >= progress.startedAt;
+    if (complete && progress.stage === 'extract') {
+      // MTU writes JSON directly. A partially written document does not count as a completed page.
+      try {
+        JSON.parse(fs.readFileSync(file, 'utf8'));
+      } catch {
+        complete = false;
+      }
+    }
+    if (complete) completed.push(stat.mtimeMs);
+  }
+
+  completed.sort((a, b) => a - b);
+  const recent = completed.slice(-6);
+  return {
+    ...progress,
+    remainingPages: progress.pages.length - completed.length,
+    pageTimesMs: recent.slice(1).map((time, index) => time - recent[index]),
+  };
+}
+
 function randomJitter(minMs, maxMs) {
   return minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs));
+}
+
+function isRetryableFetchError(httpCode) {
+  return httpCode === 0 || httpCode === 429 || (httpCode >= 500 && httpCode < 600);
 }
 
 async function callWithBackoff(fn, { maxRetries = 3, label = 'request' } = {}) {
@@ -944,8 +1546,7 @@ async function callWithBackoff(fn, { maxRetries = 3, label = 'request' } = {}) {
       return fn();
     } catch (err) {
       lastErr = err;
-      const retryable = err.httpCode === 429 || err.httpCode === 0 || (err.httpCode >= 500 && err.httpCode < 600);
-      if (!retryable || attempt === maxRetries) {
+      if (!isRetryableFetchError(err.httpCode) || attempt === maxRetries) {
         throw err;
       }
       const waitMs = backoffs[Math.min(attempt, backoffs.length - 1)];
@@ -958,20 +1559,22 @@ async function callWithBackoff(fn, { maxRetries = 3, label = 'request' } = {}) {
   throw lastErr;
 }
 
-async function runFetchStage(manifestPath, manifest, args = {}) {
+async function runFetchStage(manifestPath, manifest, args = {}, selectedWorks = null) {
   const localCfg = loadLocalConfig();
   const netOpts = {
     proxy: resolveProxy(args.proxy, localCfg),
     phpsessid: args.phpsessid || localCfg?.pixiv?.phpsessid || null,
   };
-  const baseDelayMs = Math.max(400, Number(args['delay-ms'] || 1400));
+  const baseDelayMs = Math.max(300, Number(args['delay-ms'] || 550));
   const retryFailed = toBool(args['retry-failed'], false);
   const cooldownEvery = Math.max(5, Number(args['cooldown-every'] || 30));
   const cooldownMs = Math.max(0, Number(args['cooldown-ms'] || 15000));
 
-  const targets = manifest.works.filter(
+  const coordinated = selectedWorks !== null;
+  const targets = selectedWorks ?? manifest.works.filter(
     (w) => w.status === 'planned' || (retryFailed && w.status === 'failed_fetch')
   );
+  const retryOptions = coordinated ? { maxRetries: 0 } : {};
 
   let fetchedNow = 0;
   let skippedNow = 0;
@@ -991,27 +1594,36 @@ async function runFetchStage(manifestPath, manifest, args = {}) {
       rawRoot: manifest.rawRoot,
       translatedRoot: manifest.translatedRoot,
       requireMeta: true,
+      expectedPageCount: w.expectedPageCount || 0,
     });
     if (probed.status !== 'planned') {
       w.title = probed.title || w.title;
       w.workFolder = probed.workFolder || w.workFolder;
       w.workDir = probed.workDir || w.workDir;
       w.outputDir = probed.outputDir || w.outputDir;
+      w.expectedPageCount = probed.expectedPageCount;
       w.pageCount = probed.rawPageCount || w.pageCount;
       w.status = probed.status;
       w.error = null;
+      delete w.fetch;
       w.updatedAt = new Date().toISOString();
       skippedNow++;
       saveManifest(manifestPath, manifest);
       continue;
     }
 
-    if (i > 0) {
-      if (fetchedNow > 0 && fetchedNow % cooldownEvery === 0 && cooldownMs > 0) {
+    const laterPages = coordinated ? targets.slice(i + 1).reduce((total, work) =>
+      total + (work.fetch?.missingPages?.length ?? (work.pageCount || 1)), 0) : 0;
+    const progress = coordinated && beginWaitStage(manifestPath, manifest, 'fetch',
+      laterPages + (w.fetch?.missingPages?.length ?? (w.pageCount || 1)),
+      { workId: w.id, title: w.title, pageTimesMs: manifest.coordinator.progress?.pageTimesMs || [] });
+
+    if (i > 0 || coordinated) {
+      if (!coordinated && fetchedNow > 0 && fetchedNow % cooldownEvery === 0 && cooldownMs > 0) {
         process.stderr.write(`[batch-pipeline] fetched ${fetchedNow} works, cooling down ${Math.round(cooldownMs / 1000)}s...\n`);
         await sleep(cooldownMs);
       } else {
-        await sleep(randomJitter(baseDelayMs, Math.round(baseDelayMs * 1.8)));
+        await sleep(randomJitter(baseDelayMs, Math.round(baseDelayMs * 1.6)));
       }
     }
 
@@ -1020,7 +1632,7 @@ async function runFetchStage(manifestPath, manifest, args = {}) {
     try {
       const detail = await callWithBackoff(
         () => curlGetJson(`https://www.pixiv.net/ajax/illust/${w.id}`, netOpts),
-        { label: `illust/${w.id}` }
+        { ...retryOptions, label: `illust/${w.id}` }
       );
       if (detail.illustType === 2) {
         w.title = detail.title || w.title;
@@ -1032,10 +1644,10 @@ async function runFetchStage(manifestPath, manifest, args = {}) {
         continue;
       }
 
-      await sleep(randomJitter(350, 700));
+      await sleep(randomJitter(120, 260));
       const pages = await callWithBackoff(
         () => curlGetJson(`https://www.pixiv.net/ajax/illust/${w.id}/pages`, netOpts),
-        { label: `illust/${w.id}/pages` }
+        { ...retryOptions, label: `illust/${w.id}/pages` }
       );
 
       if (!Array.isArray(pages) || pages.length === 0) {
@@ -1044,70 +1656,103 @@ async function runFetchStage(manifestPath, manifest, args = {}) {
 
       const outRoot = path.dirname(manifest.authorDir);
       const paths = buildWorkPaths(outRoot, detail);
-      fs.mkdirSync(paths.workDir, { recursive: true });
+      const workDir = probed.workDir || paths.workDir;
+      await downloadArtworkPages({
+        detail,
+        pages,
+        workDir,
+        netOpts,
+        skipExisting: true,
+        onPlan: ({ pageCount, missing }) => {
+          w.title = detail.title || w.title;
+          w.workFolder = path.basename(workDir);
+          w.workDir = workDir;
+          w.outputDir = probed.outputDir || path.join(manifest.translatedRoot, w.workFolder + '-translated');
+          w.expectedPageCount = pageCount;
+          w.pageCount = pageCount;
+          w.fetch = { ...w.fetch, missingPages: missing.map(({ page }) => page) };
+          if (progress) {
+            progress.title = w.title;
+            progress.remainingPages = laterPages + missing.length;
+            progress.page = missing[0]?.page;
+          }
+          saveManifest(manifestPath, manifest);
+        },
+        delayBeforePage: async ({ page }) => {
+          if (page > 1) {
+            await sleep(randomJitter(120, 260));
+          }
+        },
+        downloadFile: (imgUrl, destPath, { page }) =>
+          callWithBackoff(
+            () =>
+              curlDownloadFile(imgUrl, destPath, {
+                ...netOpts,
+                referer: `https://www.pixiv.net/artworks/${w.id}`,
+              }),
+            { ...retryOptions, label: `page ${w.id}#${page}` }
+          ),
+        onPageSaved: ({ page }) => {
+          w.fetch.missingPages = w.fetch.missingPages.filter((missingPage) => missingPage !== page);
+          if (progress) {
+            const now = Date.now();
+            const elapsed = now - (progress.lastProgressAt || progress.startedAt);
+            progress.pageTimesMs = [...progress.pageTimesMs.slice(-4), elapsed];
+            progress.lastProgressAt = now;
+            progress.remainingPages = laterPages + w.fetch.missingPages.length;
+            progress.page = w.fetch.missingPages[0];
+            saveManifest(manifestPath, manifest);
+          }
+        },
+      });
 
-      for (let pi = 0; pi < pages.length; pi++) {
-        const urls = pages[pi]?.urls || {};
-        const imgUrl = urls.original || urls.regular;
-        if (!imgUrl) continue;
-        const fileName = formatPageFileName(pi, imgUrl);
-        const destPath = path.join(paths.workDir, fileName);
-        if (fs.existsSync(destPath) && fs.statSync(destPath).size > 0) {
-          continue;
-        }
-        if (pi > 0) {
-          await sleep(randomJitter(350, 700));
-        }
-        await callWithBackoff(
-          () =>
-            curlDownloadFile(imgUrl, destPath, {
-              ...netOpts,
-              referer: `https://www.pixiv.net/artworks/${w.id}`,
-            }),
-          { label: `page ${w.id}#${pi + 1}` }
-        );
-      }
-
-      fs.writeFileSync(
-        path.join(paths.workDir, 'pixiv_meta.json'),
-        JSON.stringify(
-          {
-            id: String(detail.id),
-            title: detail.title,
-            userId: String(detail.userId),
-            userName: detail.userName,
-            illustType: detail.illustType,
-            pageCount: detail.pageCount,
-            xRestrict: detail.xRestrict,
-            url: `https://www.pixiv.net/artworks/${detail.id}`,
-            tags: (detail.tags?.tags || []).map((t) => t.tag),
-            downloadedAt: new Date().toISOString(),
-          },
-          null,
-          2
-        ) + '\n',
-        'utf8'
-      );
-
-      w.title = detail.title || w.title;
-      w.workFolder = paths.workFolder;
-      w.workDir = paths.workDir;
-      w.outputDir = paths.expectedOutputDir;
-      w.pageCount = listImageFiles(paths.workDir).length;
+      delete w.fetch;
       w.status = 'fetched';
       w.error = null;
       w.updatedAt = new Date().toISOString();
       fetchedNow++;
       consecutiveRateLimits = 0;
+      const state = manifest.coordinator;
+      if (coordinated) {
+        state.fetchedSinceCooldown++;
+        if (state.fetchedSinceCooldown >= cooldownEvery) {
+          state.fetchedSinceCooldown = 0;
+          const hasMoreToFetch = manifest.works.some(
+            (other) => other.status === 'planned' || (other.status === 'failed_fetch' && other.fetch?.retryAt)
+          );
+          if (hasMoreToFetch && cooldownMs > 0) {
+            state.fetchPausedUntil = Date.now() + cooldownMs;
+          }
+        }
+      }
       saveManifest(manifestPath, manifest);
+      if (coordinated && state.fetchPausedUntil > Date.now()) break;
     } catch (err) {
       w.status = 'failed_fetch';
       w.error = String(err.message || err).slice(0, 300);
+      if (coordinated) {
+        const delays = [10000, 30000, 90000];
+        const attempts = (w.fetch?.attempts || 0) + 1;
+        const delay = delays[attempts - 1];
+        const now = Date.now();
+        w.fetch = {
+          ...w.fetch,
+          attempts,
+          retryAt: delay && isRetryableFetchError(err.httpCode)
+            ? now + (err.httpCode === 429 ? Math.max(120000, delay) : delay)
+            : null,
+        };
+        if (err.httpCode === 429) manifest.coordinator.fetchPausedUntil = now + 120000;
+      }
       w.updatedAt = new Date().toISOString();
       failedNow++;
       saveManifest(manifestPath, manifest);
 
       if (err.httpCode === 429) {
+        if (coordinated) {
+          circuitBroken = true;
+          break;
+        }
         consecutiveRateLimits++;
         if (consecutiveRateLimits >= DEFAULT_CIRCUIT_BREAKER_LIMIT) {
           circuitBroken = true;
@@ -1133,31 +1778,50 @@ async function runFetchStage(manifestPath, manifest, args = {}) {
 // 阶段 3：extract — GPU 分桶 OCR 提取（单次加载模型连刷 ~60 页）
 // ---------------------------------------------------------------------------
 
-function finalizeExtractedWork(w) {
-  const packed = packBatchSource(w.workDir);
-  w.pageCount = packed.pageCount || w.pageCount;
+function finalizeExtractedWork(w, packed = packBatchSource(w.workDir)) {
+  if (!packed.complete) {
+    w.status = 'failed_extract';
+    w.error = formatProjectIntegrityError(packed);
+    w.updatedAt = new Date().toISOString();
+    return { ...packed, ok: false, error: w.error };
+  }
+  w.pageCount = packed.pageCount;
   w.regionCount = packed.regionCount;
   w.error = null;
   w.updatedAt = new Date().toISOString();
-  // 0 气泡纯图作品直接进入 translated，并写出空译文 JSON 以便 render 阶段直拷原图
+  // 仅当全部预期原图页的工程 JSON 均有效且确实 0 气泡时，才进入 translated 直拷原图通道
   if (packed.regionCount === 0) {
     const emptyTransPath = path.join(w.workDir, WORK_DIR_NAME, 'agy_batch_translated.json');
     writeJsonAtomic(emptyTransPath, { pages: [] });
+    w.translatedRegionCount = 0;
     w.status = 'translated';
   } else {
     w.status = 'extracted';
   }
-  return packed;
+  return { ...packed, ok: true };
 }
 
 function runExtractStage(manifestPath, manifest, args = {}) {
   const retryFailed = toBool(args['retry-failed'], false);
-  const targets = manifest.works.filter(
+  let targets = manifest.works.filter(
     (w) => w.workDir && fs.existsSync(w.workDir) && (w.status === 'fetched' || (retryFailed && w.status === 'failed_extract'))
   );
-
+  const candidates = targets.length;
+  let extractedNow = 0;
+  let zeroRegionNow = 0;
+  if (args.reuseProject) {
+    targets = targets.filter((w) => {
+      const packed = packBatchSource(w.workDir);
+      if (!packed.complete) return true;
+      finalizeExtractedWork(w, packed);
+      if (packed.regionCount === 0) zeroRegionNow++;
+      else extractedNow++;
+      saveManifest(manifestPath, manifest);
+      return false;
+    });
+  }
   if (targets.length === 0) {
-    return { candidates: 0, bucketsRun: 0, extractedNow: 0, zeroRegionNow: 0, failedNow: 0 };
+    return { candidates, bucketsRun: 0, extractedNow, zeroRegionNow, failedNow: 0 };
   }
 
   const localCfg = loadLocalConfig();
@@ -1178,13 +1842,12 @@ function runExtractStage(manifestPath, manifest, args = {}) {
   const logsDir = path.join(manifest.batchDir, 'logs');
   fs.mkdirSync(logsDir, { recursive: true });
 
-  let extractedNow = 0;
-  let zeroRegionNow = 0;
   let failedNow = 0;
 
   for (let bi = 0; bi < buckets.length; bi++) {
     const bucket = buckets[bi];
-    const logPath = path.join(logsDir, `extract_${bucket.bucketId}.log`);
+    const logTag = args.logTag ? args.logTag + '_' : '';
+    const logPath = path.join(logsDir, 'extract_' + logTag + bucket.bucketId + '.log');
     const tempOut = createExtractTempOutputDir();
     process.stderr.write(
       `[batch-pipeline] GPU extract ${bucket.bucketId} (${bi + 1}/${buckets.length}): ${bucket.works.length} works, ${bucket.totalPages} pages (${engine.detector}+${engine.ocr})...\n`
@@ -1192,6 +1855,7 @@ function runExtractStage(manifestPath, manifest, args = {}) {
 
     let cliRun;
     try {
+      beginGpuWait(manifestPath, manifest, 'extract', bucket.works);
       cliRun = runMtuLocal({
         mtuDir,
         pyInfo,
@@ -1216,7 +1880,8 @@ function runExtractStage(manifestPath, manifest, args = {}) {
           failedNow++;
         } else {
           const packed = finalizeExtractedWork(w);
-          if (packed.regionCount === 0) zeroRegionNow++;
+          if (!packed.ok) failedNow++;
+          else if (packed.regionCount === 0) zeroRegionNow++;
           else extractedNow++;
         }
       }
@@ -1230,10 +1895,11 @@ function runExtractStage(manifestPath, manifest, args = {}) {
         `[batch-pipeline] ${bucket.bucketId} 整体失败，自动降级逐篇提取以隔离故障作品...\n`
       );
       for (const w of bucket.works) {
-        const singleLog = path.join(logsDir, `extract_single_${w.id}.log`);
+        const singleLog = path.join(logsDir, 'extract_' + logTag + 'single_' + w.id + '.log');
         const singleTempOut = createExtractTempOutputDir();
         let singleRun;
         try {
+          beginGpuWait(manifestPath, manifest, 'extract', [w]);
           singleRun = runMtuLocal({
             mtuDir,
             pyInfo,
@@ -1250,7 +1916,8 @@ function runExtractStage(manifestPath, manifest, args = {}) {
 
         if (singleRun.ok && collectProjectJsonFiles(w.workDir).length > 0) {
           const packed = finalizeExtractedWork(w);
-          if (packed.regionCount === 0) zeroRegionNow++;
+          if (!packed.ok) failedNow++;
+          else if (packed.regionCount === 0) zeroRegionNow++;
           else extractedNow++;
         } else {
           w.status = 'failed_extract';
@@ -1271,7 +1938,7 @@ function runExtractStage(manifestPath, manifest, args = {}) {
   }
 
   return {
-    candidates: targets.length,
+    candidates,
     bucketsRun: buckets.length,
     extractedNow,
     zeroRegionNow,
@@ -1284,7 +1951,7 @@ function runExtractStage(manifestPath, manifest, args = {}) {
 // 阶段 4：pack-super — 合并超级批次待翻包
 // ---------------------------------------------------------------------------
 
-function runPackSuperStage(manifestPath, manifest, args = {}) {
+function runPackSuperStage(manifestPath, manifest, args = {}, { holdTail = false } = {}) {
   const repack = toBool(args.repack, false);
   const maxChars = Number(args['max-chars'] || manifest.settings?.maxCharsPerBatch || DEFAULT_MAX_CHARS_PER_BATCH);
   const maxRegions = Number(args['max-regions'] || manifest.settings?.maxRegionsPerBatch || DEFAULT_MAX_REGIONS_PER_BATCH);
@@ -1310,28 +1977,45 @@ function runPackSuperStage(manifestPath, manifest, args = {}) {
   }
 
   const workSources = [];
+  const regionCountByWorkId = new Map();
+  let failedCount = 0;
   for (const w of candidates) {
-    const batchSrcPath = path.join(w.workDir, WORK_DIR_NAME, 'agy_batch_source.json');
-    let srcObj;
-    if (fs.existsSync(batchSrcPath)) {
-      srcObj = JSON.parse(fs.readFileSync(batchSrcPath, 'utf8'));
-    } else {
-      packBatchSource(w.workDir);
-      srcObj = JSON.parse(fs.readFileSync(batchSrcPath, 'utf8'));
+    const { project, pages } = readBatchSource(w.workDir);
+    if (!project.complete) {
+      w.status = 'failed_extract';
+      w.batchId = null;
+      w.error = formatProjectIntegrityError(project);
+      w.updatedAt = new Date().toISOString();
+      failedCount++;
+      continue;
     }
+
+    w.pageCount = project.rawPageCount || w.pageCount;
+    w.regionCount = project.regionCount;
+    regionCountByWorkId.set(String(w.id), project.regionCount);
+
     workSources.push({
       id: w.id,
       title: w.title || w.workFolder || w.id,
-      pages: srcObj.pages || [],
+      pages,
     });
   }
 
+  const superDir = path.join(manifest.batchDir, 'super_batches');
   const existingBatchNums = Object.keys(manifest.superBatches || {})
     .map((k) => {
       const m = k.match(/(\d+)$/);
       return m ? Number(m[1]) : 0;
     })
     .filter((n) => n > 0);
+  if (fs.existsSync(superDir)) {
+    try {
+      for (const name of fs.readdirSync(superDir)) {
+        const m = name.match(/^super_batch_(\d+)\.json$/);
+        if (m) existingBatchNums.push(Number(m[1]));
+      }
+    } catch {}
+  }
   const startIndex = existingBatchNums.length > 0 ? Math.max(...existingBatchNums) + 1 : 1;
 
   const glossaryObj = readGlossaryObject(manifest.glossaryPath);
@@ -1342,25 +2026,26 @@ function runPackSuperStage(manifestPath, manifest, args = {}) {
     glossaryTerms: glossaryObj.terms,
   });
 
-  // 0 气泡作品直接进入 translated
+  // 0 气泡作品（已通过工程完整性检验）直接进入 translated
   for (const zwid of zeroRegionWorkIds) {
     const w = manifest.works.find((x) => x.id === zwid);
     if (w) {
       w.regionCount = 0;
       w.status = 'translated';
+      w.error = null;
       w.updatedAt = new Date().toISOString();
       writeJsonAtomic(path.join(w.workDir, WORK_DIR_NAME, 'agy_batch_translated.json'), { pages: [] });
     }
   }
 
-  const superDir = path.join(manifest.batchDir, 'super_batches');
   fs.mkdirSync(superDir, { recursive: true });
   manifest.superBatches = manifest.superBatches || {};
 
   const createdSummary = [];
   const now = new Date().toISOString();
 
-  for (const b of batches) {
+  const readyBatches = holdTail ? batches.slice(0, -1) : batches;
+  for (const b of readyBatches) {
     const sourcePath = path.join(superDir, `${b.batchId}.json`);
     const translatedPath = path.join(superDir, `${b.batchId}_translated.json`);
     const qaPath = path.join(superDir, `${b.batchId}_qa.json`);
@@ -1376,6 +2061,7 @@ function runPackSuperStage(manifestPath, manifest, args = {}) {
       qaPath,
       status: 'pending',
       createdAt: now,
+      inboxKey: randomUUID(),
     };
 
     for (const wid of b.workIds) {
@@ -1383,6 +2069,9 @@ function runPackSuperStage(manifestPath, manifest, args = {}) {
       if (w) {
         w.status = 'packed';
         w.batchId = b.batchId;
+        if (regionCountByWorkId.has(String(wid))) {
+          w.regionCount = regionCountByWorkId.get(String(wid));
+        }
         w.updatedAt = now;
       }
     }
@@ -1397,12 +2086,13 @@ function runPackSuperStage(manifestPath, manifest, args = {}) {
     });
   }
 
-  saveManifest(manifestPath, manifest);
+  if (repack || createdSummary.length || zeroRegionWorkIds.length || failedCount > 0) saveManifest(manifestPath, manifest);
 
   return {
     candidates: candidates.length,
     createdBatches: createdSummary,
     zeroRegionCount: zeroRegionWorkIds.length,
+    failedCount,
   };
 }
 
@@ -1410,8 +2100,7 @@ function runPackSuperStage(manifestPath, manifest, args = {}) {
 // 阶段 5：qa-unpack — 自动质检门禁 + 滚动合并术语表 + 拆分回填工程 JSON
 // ---------------------------------------------------------------------------
 
-function cmdQaUnpack(args) {
-  const { absPath: manifestPath, manifest } = loadManifest(args.manifest);
+function runQaUnpack(manifestPath, manifest, args) {
   const batchId = args.batch;
   if (!batchId) {
     throw new Error('缺少 --batch <super_batch_NNN>');
@@ -1455,6 +2144,9 @@ function cmdQaUnpack(args) {
 
   if (!qa.ok && !force) {
     binfo.status = 'qa_rejected';
+    if (args.submissionId) {
+      binfo.rejectedSubmissions = [...(binfo.rejectedSubmissions || []), args.submissionId];
+    }
     for (const wid of binfo.workIds || []) {
       const w = manifest.works.find((x) => x.id === wid);
       if (w) {
@@ -1467,22 +2159,15 @@ function cmdQaUnpack(args) {
       }
     }
     saveManifest(manifestPath, manifest);
-    console.log(
-      JSON.stringify(
-        {
-          ok: false,
-          stage: 'qa-unpack',
-          batchId,
-          qaPath: binfo.qaPath,
-          summary: qa.summary,
-          errors: qa.errors.slice(0, 30),
-          warningsCount: qa.warnings.length,
-        },
-        null,
-        2
-      )
-    );
-    process.exit(1);
+    return {
+      ok: false,
+      stage: 'qa-unpack',
+      batchId,
+      qaPath: binfo.qaPath,
+      summary: qa.summary,
+      errors: qa.errors.slice(0, 30),
+      warningsCount: qa.warnings.length,
+    };
   }
 
   // 合并新术语到作者级 glossary.json
@@ -1493,40 +2178,165 @@ function cmdQaUnpack(args) {
   const targetLang = String(args['target-lang'] || manifest.settings?.targetLang || localCfg.targetLang || 'CHS').toUpperCase();
   const fontFamily = args['font-family'] ?? localCfg.render?.fontFamily ?? null;
 
+  const expectedRegionsByWork = new Map();
+  for (const sw of sourceBatch.works || []) {
+    let count = 0;
+    for (const pg of sw.pages || []) {
+      count += Array.isArray(pg.t) ? pg.t.length : 0;
+    }
+    expectedRegionsByWork.set(String(sw.w), count);
+  }
+
   const appliedWorks = [];
+  const applyFailures = [];
   for (const wid of binfo.workIds || []) {
-    const w = manifest.works.find((x) => x.id === wid);
-    const workTransObj = qa.normalizedByWork.get(wid);
-    if (!w || !workTransObj) continue;
+    const w = manifest.works.find((x) => String(x.id) === String(wid));
+    const workTransObj = qa.normalizedByWork.get(String(wid));
+    if (!w || !workTransObj) {
+      applyFailures.push({
+        workId: String(wid),
+        expectedRegions: expectedRegionsByWork.get(String(wid)) ?? 0,
+        updatedRegions: 0,
+        reason: !w ? 'manifest 中缺少对应作品' : 'QA 结果缺少该作品译文',
+      });
+      continue;
+    }
+    if (args.submissionId && (w.status === 'rendered' || w.appliedSubmission === args.submissionId)) continue;
 
-    const singleTransPath = path.join(w.workDir, WORK_DIR_NAME, 'agy_batch_translated.json');
-    writeJsonAtomic(singleTransPath, workTransObj);
+    const expectedRegions = expectedRegionsByWork.get(String(wid)) ?? 0;
+    if (!w.workDir || !fs.existsSync(w.workDir)) {
+      const reason = `作品目录不存在: ${w.workDir || '(空)'}`;
+      w.status = 'failed_extract';
+      w.error = `回填失败: ${reason}`;
+      w.updatedAt = now;
+      applyFailures.push({ workId: String(wid), expectedRegions, updatedRegions: 0, reason });
+      continue;
+    }
 
-    const applied = applyTranslationsToProject({
-      inputPath: w.workDir,
-      translationsPath: singleTransPath,
-      targetLang,
-      fontFamily,
-    });
+    let releaseWorkLock = null;
+    try {
+      releaseWorkLock = takeWriter(workWriterDirectory(w.workDir), '作品目录正在被其他进程写入: ' + w.workDir);
+    } catch (lockErr) {
+      const reason = lockErr.message || String(lockErr);
+      w.status = 'failed_extract';
+      w.error = `回填失败: ${reason}`;
+      w.updatedAt = now;
+      applyFailures.push({ workId: String(wid), expectedRegions, updatedRegions: 0, reason });
+      continue;
+    }
 
-    w.status = 'translated';
-    w.error = null;
-    w.updatedAt = now;
-    appliedWorks.push({
-      id: w.id,
-      title: w.title,
-      updatedPages: applied.updatedPages,
-      updatedRegions: applied.updatedRegions,
-    });
+    try {
+      const foreignOwner = isForeignWorkOwnerActive(readWorkOwner(w.workDir), manifestPath, w.workDir);
+      if (foreignOwner.active && !force) {
+        const reason = `作品已被另一清单 (${foreignOwner.owner.manifestPath}) 占用（状态: ${foreignOwner.ownerStatus}），拒绝跨清单覆盖工程译文；请先完成原清单渲染，或传 --force 显式接管`;
+        w.status = 'failed_extract';
+        w.error = `回填失败: ${reason}`;
+        w.updatedAt = now;
+        applyFailures.push({ workId: String(wid), expectedRegions, updatedRegions: 0, reason });
+        continue;
+      }
+
+      const singleTransPath = path.join(w.workDir, WORK_DIR_NAME, 'agy_batch_translated.json');
+      writeJsonAtomic(singleTransPath, workTransObj);
+
+      let applied;
+      try {
+        applied = applyTranslationsToProject({
+          inputPath: w.workDir,
+          translationsPath: singleTransPath,
+          targetLang,
+          fontFamily,
+        });
+      } catch (err) {
+        const reason = `写入工程 JSON 失败: ${err.message || err}`;
+        w.status = 'failed_extract';
+        w.error = `回填失败: ${reason}`;
+        w.updatedAt = now;
+        applyFailures.push({ workId: String(wid), expectedRegions, updatedRegions: 0, reason });
+        continue;
+      }
+
+      const missedCount = Number(applied.missedRegionsCount || 0);
+      if (!applied.projectComplete || applied.updatedRegions !== expectedRegions || missedCount > 0) {
+        const reason = `工程气泡与待翻包不一致：预期写入 ${expectedRegions} 个气泡，实际写入 ${applied.updatedRegions} 个（未命中 ${missedCount} 个）`;
+        w.status = 'failed_extract';
+        w.error = `回填失败: ${reason}`;
+        w.updatedAt = now;
+        applyFailures.push({
+          workId: String(wid),
+          expectedRegions,
+          updatedRegions: applied.updatedRegions,
+          missedRegionsCount: missedCount,
+          missedRegions: (applied.missedRegions || []).slice(0, 10),
+          reason,
+        });
+        continue;
+      }
+
+      writeWorkOwner(w.workDir, {
+        manifestPath: path.resolve(manifestPath),
+        workId: String(w.id),
+        batchId,
+        state: 'translated',
+        submissionId: args.submissionId || null,
+        updatedAt: now,
+      });
+
+      let nonEmptyRegions = 0;
+      for (const pg of workTransObj.pages || []) {
+        for (const item of pg.items || []) {
+          if (String(item?.dst || '').trim().length > 0) nonEmptyRegions += 1;
+        }
+      }
+      w.regionCount = expectedRegions;
+      w.translatedRegionCount = nonEmptyRegions;
+      w.status = 'translated';
+      w.error = null;
+      w.updatedAt = now;
+      if (args.submissionId) {
+        w.appliedSubmission = args.submissionId;
+        saveManifest(manifestPath, manifest);
+      }
+      appliedWorks.push({
+        id: w.id,
+        title: w.title,
+        updatedPages: applied.updatedPages,
+        updatedRegions: applied.updatedRegions,
+      });
+    } finally {
+      releaseWorkLock?.();
+    }
+  }
+
+  if (applyFailures.length > 0) {
+    binfo.status = 'apply_failed';
+    binfo.applyError = applyFailures.map((f) => `${f.workId}: ${f.reason}`).join('；');
+    if (args.submissionId) {
+      binfo.rejectedSubmissions = [...(binfo.rejectedSubmissions || []), args.submissionId];
+    }
+    saveManifest(manifestPath, manifest);
+    return {
+      ok: false,
+      stage: 'qa-unpack',
+      batchId,
+      qaPath: binfo.qaPath,
+      summary: qa.summary,
+      warnings: qa.warnings.slice(0, 15),
+      appliedCount: appliedWorks.length,
+      applyFailures,
+      error: binfo.applyError,
+      manifestSummary: summarizeManifest(manifest),
+    };
   }
 
   binfo.status = 'applied';
   binfo.appliedAt = now;
-  saveManifest(manifestPath, manifest);
+  delete binfo.applyError;
+  if (args.submissionId) binfo.appliedSubmission = args.submissionId;
 
   // 同步刷新后续尚未翻的 super_batch 中的 glossary，确保新术语滚动生效
   const updatedGlossary = readGlossaryObject(manifest.glossaryPath);
-  if (glossaryMerge.added > 0) {
+  if (glossaryMerge.added > 0 || (args.submissionId && Object.keys(translatedBatch.newTerms || {}).length > 0)) {
     for (const other of Object.values(manifest.superBatches || {})) {
       if (other.status === 'pending' && fs.existsSync(other.sourcePath)) {
         try {
@@ -1538,23 +2348,18 @@ function cmdQaUnpack(args) {
     }
   }
 
-  console.log(
-    JSON.stringify(
-      {
-        ok: true,
-        stage: 'qa-unpack',
-        batchId,
-        qaPath: binfo.qaPath,
-        summary: qa.summary,
-        warnings: qa.warnings.slice(0, 15),
-        glossaryMerge,
-        appliedCount: appliedWorks.length,
-        manifestSummary: summarizeManifest(manifest),
-      },
-      null,
-      2
-    )
-  );
+  saveManifest(manifestPath, manifest);
+  return {
+    ok: true,
+    stage: 'qa-unpack',
+    batchId,
+    qaPath: binfo.qaPath,
+    summary: qa.summary,
+    warnings: qa.warnings.slice(0, 15),
+    glossaryMerge,
+    appliedCount: appliedWorks.length,
+    manifestSummary: summarizeManifest(manifest),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1573,11 +2378,12 @@ function moveDirContentsAtomic(srcDir, dstDir) {
   }
 }
 
-function copyRawImagesToOutput(workDir, outputDir) {
+function copyRawImagesToOutput(workDir, outputDir, onPage) {
   fs.mkdirSync(outputDir, { recursive: true });
   const imgs = listImageFiles(workDir);
   for (const img of imgs) {
     fs.copyFileSync(path.join(workDir, img), path.join(outputDir, img));
+    onPage?.(img);
   }
   return imgs.length;
 }
@@ -1602,15 +2408,55 @@ function runRenderStage(manifestPath, manifest, args = {}) {
     w.workFolder = workFolder;
     w.outputDir = w.outputDir || path.join(manifest.translatedRoot, `${workFolder}-translated`);
 
-    // 0 气泡纯图作品直接复制原图到中文翻译目录，省 GPU 耗时
-    if (Number(w.regionCount || 0) === 0) {
-      const copied = copyRawImagesToOutput(w.workDir, w.outputDir);
-      w.pageCount = copied;
-      w.status = 'rendered';
-      w.error = null;
+    const foreignOwner = isForeignWorkOwnerActive(readWorkOwner(w.workDir), manifestPath, w.workDir);
+    if (foreignOwner.active) {
+      w.status = 'failed_render';
+      w.error = `渲染校验失败: 作品工程当前归属另一清单 (${foreignOwner.owner.manifestPath})，拒绝使用异清单工程渲染`;
       w.updatedAt = new Date().toISOString();
-      copiedZeroRegionNow++;
+      failedNow++;
       saveManifest(manifestPath, manifest);
+      continue;
+    }
+
+    // 0 气泡纯图作品直接复制原图到中文翻译目录，省 GPU 耗时；
+    // 必须实时核验工程 JSON 完整性与真实气泡数，严禁将有字作品或损坏工程当作无字作品直接复制原图。
+    if (Number(w.regionCount || 0) === 0) {
+      const project = inspectWorkProject(w.workDir);
+      if (!project.complete) {
+        w.status = 'failed_render';
+        w.error = `零气泡渲染校验失败: ${formatProjectIntegrityError(project)}`;
+        w.updatedAt = new Date().toISOString();
+        failedNow++;
+        saveManifest(manifestPath, manifest);
+      } else if (project.regionCount > 0) {
+        w.regionCount = project.regionCount;
+        w.updatedAt = new Date().toISOString();
+        saveManifest(manifestPath, manifest);
+        gpuWorks.push(w);
+      } else {
+        const progress = beginWaitStage(manifestPath, manifest, 'render', w.pageCount || 1,
+          { workId: w.id, title: w.title });
+        const copied = copyRawImagesToOutput(w.workDir, w.outputDir, progress && ((page) => {
+          progress.lastProgressAt = Date.now();
+          progress.remainingPages--;
+          progress.page = page;
+          saveManifest(manifestPath, manifest);
+        }));
+        const nowIso = new Date().toISOString();
+        w.pageCount = copied;
+        w.status = 'rendered';
+        w.error = null;
+        w.updatedAt = nowIso;
+        writeWorkOwner(w.workDir, {
+          manifestPath: path.resolve(manifestPath),
+          workId: String(w.id),
+          batchId: w.batchId || null,
+          state: 'rendered',
+          updatedAt: nowIso,
+        });
+        copiedZeroRegionNow++;
+        saveManifest(manifestPath, manifest);
+      }
     } else {
       gpuWorks.push(w);
     }
@@ -1652,26 +2498,37 @@ function runRenderStage(manifestPath, manifest, args = {}) {
   const commitRenderedWork = (w, stagingDir, logPath) => {
     const expectedFolder = path.basename(w.workDir);
     const renderedSubdir = path.join(stagingDir, expectedFolder);
-    const rawCount = listImageFiles(w.workDir).length;
-    const outImgs = fs.existsSync(renderedSubdir) ? listImageFiles(renderedSubdir) : [];
-    if (outImgs.length === 0 || (rawCount > 0 && outImgs.length < rawCount)) {
+    const rendered = inspectRenderedOutput(w.workDir, fs.existsSync(renderedSubdir) ? renderedSubdir : null);
+    if (!rendered.complete) {
+      const missingSample = rendered.missingPages.slice(0, 5).join(', ');
       w.status = 'failed_render';
-      w.error = `渲染输出页数不完整 (${outImgs.length}/${rawCount}，见 ${logPath})`;
+      w.error = `渲染输出页不完整 (${rendered.matchedPageCount}/${rendered.rawPageCount}${missingSample ? `，缺少: ${missingSample}` : ''}，见 ${logPath})`;
       w.updatedAt = new Date().toISOString();
       failedNow++;
+      saveManifest(manifestPath, manifest);
       return false;
     }
     moveDirContentsAtomic(renderedSubdir, w.outputDir);
+    const nowIso = new Date().toISOString();
     w.status = 'rendered';
     w.error = null;
-    w.updatedAt = new Date().toISOString();
+    w.updatedAt = nowIso;
+    writeWorkOwner(w.workDir, {
+      manifestPath: path.resolve(manifestPath),
+      workId: String(w.id),
+      batchId: w.batchId || null,
+      state: 'rendered',
+      updatedAt: nowIso,
+    });
     renderedNow++;
+    saveManifest(manifestPath, manifest);
     return true;
   };
 
   for (let bi = 0; bi < buckets.length; bi++) {
     const bucket = buckets[bi];
-    const logPath = path.join(logsDir, `render_${bucket.bucketId}.log`);
+    const logTag = args.logTag ? args.logTag + '_' : '';
+    const logPath = path.join(logsDir, 'render_' + logTag + bucket.bucketId + '.log');
     const stagingDir = path.join(stagingRoot, `${bucket.bucketId}_${Date.now()}`);
     fs.mkdirSync(stagingDir, { recursive: true });
 
@@ -1681,6 +2538,7 @@ function runRenderStage(manifestPath, manifest, args = {}) {
 
     let cliRun;
     try {
+      beginGpuWait(manifestPath, manifest, 'render', bucket.works, stagingDir);
       cliRun = runMtuLocal({
         mtuDir,
         pyInfo,
@@ -1694,16 +2552,16 @@ function runRenderStage(manifestPath, manifest, args = {}) {
         for (const w of bucket.works) {
           commitRenderedWork(w, stagingDir, logPath);
         }
-        saveManifest(manifestPath, manifest);
       } else if (bucket.works.length > 1) {
         process.stderr.write(
           `[batch-pipeline] ${bucket.bucketId} 渲染桶失败，自动降级逐篇渲染以隔离故障作品...\n`
         );
         for (const w of bucket.works) {
-          const singleLog = path.join(logsDir, `render_single_${w.id}.log`);
+          const singleLog = path.join(logsDir, 'render_' + logTag + 'single_' + w.id + '.log');
           const singleStaging = path.join(stagingRoot, `single_${w.id}_${Date.now()}`);
           fs.mkdirSync(singleStaging, { recursive: true });
           try {
+            beginGpuWait(manifestPath, manifest, 'render', [w], singleStaging);
             const singleRun = runMtuLocal({
               mtuDir,
               pyInfo,
@@ -1773,6 +2631,7 @@ function cmdStatus(args) {
         authorDir: manifest.authorDir,
         glossaryPath: manifest.glossaryPath,
         source: manifest.source,
+        coordinator: describeCoordinator(absPath, manifest),
         summary: summarizeManifest(manifest),
       },
       null,
@@ -1789,10 +2648,12 @@ function cmdRetryFailed(args) {
     if (w.status === 'failed_fetch') {
       w.status = 'planned';
       w.error = null;
+      if (w.fetch) w.fetch = { ...w.fetch, attempts: 0, retryAt: null };
       w.updatedAt = now;
       resetCount++;
     } else if (w.status === 'failed_extract') {
       w.status = 'fetched';
+      w.batchId = null;
       w.error = null;
       w.updatedAt = now;
       resetCount++;
@@ -1841,13 +2702,663 @@ async function cmdPrepare(args) {
   );
 }
 
+function writerDirectory(manifestPath) {
+  return manifestPath + '.writers';
+}
+
+function activeWriters(dir) {
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter((name) => {
+    const match = /^(\d+)-[\da-f-]+$/.exec(name);
+    if (!match) return false;
+    try {
+      process.kill(Number(match[1]), 0);
+      return true;
+    } catch (err) {
+      if (err.code !== 'ESRCH') return true;
+      try { fs.rmdirSync(path.join(dir, name)); } catch (cleanupErr) {
+        if (cleanupErr.code !== 'ENOENT') throw cleanupErr;
+      }
+      return false;
+    }
+  });
+}
+
+function takeWriter(dir, conflictMessage) {
+  const name = process.pid + '-' + randomUUID();
+  const ticket = path.join(dir, name);
+  fs.mkdirSync(dir, { recursive: true });
+  // Publish before checking. Concurrent starters may both back off, but neither
+  // can overlook a writer that has already acquired the ticket.
+  fs.mkdirSync(ticket);
+  if (!activeWriters(dir).some((other) => other !== name)) {
+    return () => fs.rmdirSync(ticket);
+  }
+  fs.rmdirSync(ticket);
+  throw new Error(conflictMessage);
+}
+
+const WORK_OWNER_FILE = 'agy_work_owner.json';
+
+function workWriterDirectory(workDir) {
+  return path.join(workDir, WORK_DIR_NAME, '.agy_writers');
+}
+
+function workOwnerPath(workDir) {
+  return path.join(workDir, WORK_DIR_NAME, WORK_OWNER_FILE);
+}
+
+function readWorkOwner(workDir) {
+  if (!workDir) return null;
+  const p = workOwnerPath(workDir);
+  if (!fs.existsSync(p)) return null;
+  try {
+    const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return data && typeof data === 'object' ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeWorkOwner(workDir, info) {
+  if (!workDir) return;
+  writeJsonAtomic(workOwnerPath(workDir), info);
+}
+
+function isForeignWorkOwnerActive(owner, currentManifestPath, workDir) {
+  if (!owner?.manifestPath || !currentManifestPath) return { active: false };
+  const ownerManifest = path.resolve(String(owner.manifestPath));
+  const curManifest = path.resolve(String(currentManifestPath));
+  if (normalizePathForPrefixCheck(ownerManifest) === normalizePathForPrefixCheck(curManifest)) {
+    return { active: false };
+  }
+  if (owner.state === 'rendered') return { active: false };
+  if (!fs.existsSync(ownerManifest)) return { active: false };
+
+  try {
+    const { manifest: otherManifest } = loadManifest(ownerManifest);
+    const normWorkDir = workDir ? normalizePathForPrefixCheck(workDir) : null;
+    const otherWork = (otherManifest.works || []).find((x) => {
+      if (normWorkDir && x.workDir && normalizePathForPrefixCheck(x.workDir) === normWorkDir) return true;
+      return owner.workId !== undefined && String(x.id) === String(owner.workId);
+    });
+    if (!otherWork) return { active: false };
+    if (otherWork.status === 'translated') {
+      return { active: true, owner, ownerStatus: otherWork.status };
+    }
+    if (
+      (otherWork.status === 'packed' || otherWork.status === 'qa_rejected') &&
+      isCoordinatorAlive(ownerManifest, otherManifest)
+    ) {
+      return { active: true, owner, ownerStatus: otherWork.status };
+    }
+    return { active: false };
+  } catch {
+    if (owner.state === 'translated') {
+      return { active: true, owner, ownerStatus: 'translated' };
+    }
+    return { active: false };
+  }
+}
+
+function inspectManifestRenderedIntegrity(manifest) {
+  const brokenWorks = [];
+  for (const work of manifest.works || []) {
+    if (work.status !== 'rendered') continue;
+    const probed = detectLocalWorkState({
+      id: work.id,
+      title: work.title,
+      workDir: work.workDir,
+      outputDir: work.outputDir,
+      rawRoot: manifest.rawRoot,
+      translatedRoot: manifest.translatedRoot,
+      requireMeta: Boolean(manifest.source?.mode && manifest.source.mode !== 'local'),
+      expectedPageCount: work.expectedPageCount ?? (manifest.source?.mode === 'local' ? work.pageCount : 0),
+    });
+    if (!probed.rawComplete || !probed.renderedComplete) {
+      brokenWorks.push({ work, probed });
+    }
+  }
+  const hasIncompleteWorks = (manifest.works || []).some(
+    (work) => !['rendered', 'skipped'].includes(work.status)
+  );
+  return {
+    ok: brokenWorks.length === 0 && !hasIncompleteWorks,
+    brokenWorks,
+    hasIncompleteWorks,
+  };
+}
+
+function reconcileRenderedWorksOnDisk(manifestPath, manifest) {
+  const check = inspectManifestRenderedIntegrity(manifest);
+  if (check.brokenWorks.length === 0) {
+    if (manifest.coordinator?.state === 'done' && check.hasIncompleteWorks) {
+      manifest.coordinator.state = 'idle';
+      return { changed: true, reopenedCount: 0 };
+    }
+    return { changed: false, reopenedCount: 0 };
+  }
+
+  const now = new Date().toISOString();
+  for (const { work, probed } of check.brokenWorks) {
+    const foreignOwner = work.workDir
+      ? isForeignWorkOwnerActive(readWorkOwner(work.workDir), manifestPath, work.workDir)
+      : { active: false };
+    const hasLocalTranslation =
+      Boolean(work.workDir) &&
+      (Number(work.regionCount || 0) === 0 ||
+        Boolean(work.appliedSubmission) ||
+        fs.existsSync(path.join(work.workDir, WORK_DIR_NAME, 'agy_batch_translated.json')));
+
+    if (probed.rawComplete && probed.projectComplete && hasLocalTranslation && !foreignOwner.active) {
+      work.status = 'translated';
+      work.regionCount = probed.regionCount;
+    } else {
+      work.status = probed.status === 'rendered' ? 'fetched' : probed.status;
+      work.batchId = null;
+      if (probed.projectComplete) work.regionCount = probed.regionCount;
+    }
+    work.error = null;
+    work.updatedAt = now;
+  }
+
+  if (manifest.coordinator?.state === 'done') {
+    manifest.coordinator.state = 'idle';
+  }
+  return { changed: true, reopenedCount: check.brokenWorks.length };
+}
+
+function submissionDirectory(manifestPath, batch) {
+  // Each packing gets a new directory, even if a reset reuses the batch number.
+  const key = batch.inboxKey || createHash('sha256').update(batch.createdAt || batch.sourcePath).digest('hex');
+  if (!/^super_batch_\d+$/.test(batch.batchId) || !/^[\da-f-]+$/.test(key)) throw new Error('无效的批次 ID');
+  return path.join(manifestPath + '.inbox', batch.batchId + '-' + key);
+}
+
+function pendingSubmission(manifestPath, batch) {
+  const dir = submissionDirectory(manifestPath, batch);
+  if (!fs.existsSync(dir)) return null;
+  const entries = fs.readdirSync(dir)
+    .filter((name) => /^[\da-f]{64}\.json$/.test(name))
+    .map((name) => ({ id: name.slice(0, -5), file: path.join(dir, name) }))
+    .filter(({ id }) => !(batch.rejectedSubmissions || []).includes(id));
+  entries.sort((a, b) => fs.statSync(a.file).mtimeMs - fs.statSync(b.file).mtimeMs);
+  return entries[0] || null;
+}
+
+function nextPendingBatch(manifest) {
+  return Object.values(manifest.superBatches || {})
+    .filter((batch) => batch.status !== 'applied' && batch.status !== 'apply_failed')
+    .sort((a, b) => naturalCompare(a.batchId, b.batchId))[0];
+}
+
+function cmdSubmit(args) {
+  const { absPath, manifest } = loadManifest(args.manifest);
+  const batchId = args.batch;
+  if (!/^super_batch_\d+$/.test(batchId || '')) throw new Error('无效的批次 ID');
+  const batch = manifest.superBatches?.[batchId];
+  if (!batch) throw new Error('找不到批次: ' + batchId);
+  const dir = submissionDirectory(absPath, batch);
+  let rawTranslated;
+  if (args.translated === true) {
+    throw new Error('submit 的 --translated 需要传入译文 JSON 路径或 -');
+  } else if (args.translated === '-') {
+    rawTranslated = fs.readFileSync(0, 'utf8');
+  } else if (args.translated) {
+    rawTranslated = fs.readFileSync(path.resolve(String(args.translated)), 'utf8');
+  } else if (batch.translatedPath && fs.existsSync(batch.translatedPath)) {
+    rawTranslated = fs.readFileSync(batch.translatedPath, 'utf8');
+  } else {
+    const hint = batch.translatedPath ? `（或先将译文写入默认路径: ${batch.translatedPath}）` : '';
+    throw new Error(`submit 需要 --translated <译文 JSON 路径或 ->${hint}`);
+  }
+  const translated = JSON.parse(rawTranslated);
+  if (!translated || typeof translated !== 'object' || Array.isArray(translated) || translated.batchId !== batchId) {
+    throw new Error('译文 JSON 的 batchId 必须与 --batch 一致');
+  }
+  const id = createHash('sha256').update(JSON.stringify(translated)).digest('hex');
+  if (batch.status === 'applied') {
+    if (id !== batch.appliedSubmission) throw new Error('该批次已回填，不能提交不同的译文');
+    return { ok: true, batchId, status: 'applied' };
+  }
+  if (nextPendingBatch(manifest) !== batch) throw new Error('请先完成 next 返回的当前批次');
+  if ((batch.rejectedSubmissions || []).includes(id)) return { ok: true, batchId, status: 'qa_rejected', qaPath: batch.qaPath };
+
+  const file = path.join(dir, id + '.json');
+  if (!fs.existsSync(file)) writeJsonAtomic(file, translated);
+  return { ok: true, batchId, status: 'queued' };
+}
+
+function regionBox(region) {
+  const points = Array.isArray(region?.lines)
+    ? region.lines.flatMap((line) => Array.isArray(line?.[0]) ? line : [line])
+      .filter((point) => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))
+    : [];
+  if (points.length === 0) return null;
+  // Current MTU JSON stores angle-normalized lines around an explicit center.
+  const center = region.center;
+  if (Number.isFinite(region.angle) && Array.isArray(center) && center.length === 2 && center.every(Number.isFinite)) {
+    const angle = region.angle * Math.PI / 180;
+    const [cx, cy] = center;
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    return boundsOfPoints(points.map(([x, y]) => [
+      cx + (x - cx) * cos - (y - cy) * sin,
+      cy + (x - cx) * sin + (y - cy) * cos,
+    ]));
+  }
+  return boundsOfPoints(points);
+}
+
+function boundsOfPoints(points) {
+  const xs = points.map(([x]) => x);
+  const ys = points.map(([, y]) => y);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
+const PREVIEW_SCRIPT = String.raw`
+import json, math, sys
+from PIL import Image, ImageDraw
+
+source, output = sys.argv[1:]
+spec = json.load(sys.stdin)
+with Image.open(source) as original:
+    if original.mode in ("RGBA", "LA") or "transparency" in original.info:
+        rgba = original.convert("RGBA")
+        image = Image.new("RGB", rgba.size, "white")
+        image.paste(rgba, mask=rgba.getchannel("A"))
+    else:
+        image = original.convert("RGB")
+
+regions = spec["regions"]
+if not regions:
+    result = image
+else:
+    width, height = image.size
+    scale_x = width / (spec["width"] or width)
+    scale_y = height / (spec["height"] or height)
+    tiles = []
+    for region in regions:
+        x1, y1, x2, y2 = region["box"]
+        x1, x2 = x1 * scale_x, x2 * scale_x
+        y1, y2 = y1 * scale_y, y2 * scale_y
+        margin = max(32, 0.2 * max(x2 - x1, y2 - y1))
+        box = (max(0, math.floor(x1 - margin)), max(0, math.floor(y1 - margin)),
+               min(width, math.ceil(x2 + margin)), min(height, math.ceil(y2 + margin)))
+        if box[2] <= box[0] or box[3] <= box[1]:
+            raise ValueError("Region outside original image: " + str(region["id"]))
+        tile = image.crop(box)
+        if len(regions) == 1:
+            tile_limit = (1016, 992)
+        elif len(regions) <= 6:
+            tile_limit = (500, 300)
+        elif len(regions) <= 12:
+            tile_limit = (340, 240)
+        else:
+            tile_limit = (260, 200)
+        tile.thumbnail(tile_limit, Image.Resampling.LANCZOS)
+        tiles.append((region["id"], tile))
+
+    columns = min(len(tiles), 2 if len(tiles) <= 6 else (3 if len(tiles) <= 12 else 4))
+    cell_width = max(tile.width for _, tile in tiles) + 8
+    cell_height = max(tile.height for _, tile in tiles) + 24
+    rows = math.ceil(len(tiles) / columns)
+    result = Image.new("RGB", (columns * cell_width, rows * cell_height), "white")
+    draw = ImageDraw.Draw(result)
+    for i, (region_id, tile) in enumerate(tiles):
+        x, y = i % columns * cell_width + 4, i // columns * cell_height
+        draw.text((x, y + 2), "#" + str(region_id), fill="black")
+        result.paste(tile, (x, y + 18))
+
+result.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+result.save(output, "JPEG", quality=84, optimize=True)
+`;
+
+const MAX_PREVIEW_REGIONS = 24;
+
+function cmdPreview(args) {
+  const { manifest } = loadManifest(args.manifest);
+  const work = manifest.works.find((entry) => entry.id === args.work);
+  if (!work?.workDir) throw new Error('preview 找不到已下载的作品，请传入 --work <作品 ID>');
+  const filename = typeof args.page === 'string' && listImageFiles(work.workDir).find((name) =>
+    name === args.page || path.parse(name).name === args.page);
+  if (!filename) throw new Error('preview 找不到原图，请传入 --page <页文件名>');
+  const rawPath = path.resolve(work.workDir, filename);
+  const requested = args.regions;
+  let project = null;
+  let ids = [];
+  if (requested !== undefined) {
+    const rawText = String(requested).trim();
+    if (/^all$/i.test(rawText)) {
+      project = readProjectPage(work.workDir, filename);
+      const allRegions = Array.isArray(project?.regions) ? project.regions : [];
+      for (let i = 0; i < allRegions.length && ids.length < MAX_PREVIEW_REGIONS; i++) {
+        if (regionBox(allRegions[i])) ids.push(i);
+      }
+    } else {
+      const tokens = rawText.split(',').map((s) => s.trim()).filter(Boolean);
+      if (tokens.length < 1 || tokens.length > MAX_PREVIEW_REGIONS || tokens.some((t) => !/^\d+$/.test(t))) {
+        throw new Error(`--regions 需要 all 或 1 至 ${MAX_PREVIEW_REGIONS} 个以逗号分隔的气泡 ID`);
+      }
+      ids = [...new Set(tokens.map(Number))];
+    }
+  }
+  if (ids.length && !project) project = readProjectPage(work.workDir, filename);
+  const regions = ids.map((id) => {
+    const box = regionBox(project?.regions[id]);
+    if (!box) throw new Error('找不到气泡 #' + id + ' 的坐标，可省略 --regions 生成整页缩略图');
+    return { id, box };
+  });
+  const mtuDir = detectMtuDir(args['mtu-dir']);
+  const pyInfo = detectPython(mtuDir);
+  if (!pyInfo) throw new Error('preview 需要本地 manga-translator-ui 的 Python/Pillow 环境');
+
+  const outDir = path.join(manifest.batchDir, 'previews');
+  fs.mkdirSync(outDir, { recursive: true });
+  const previewPath = path.join(outDir, randomUUID() + '.jpg');
+  const spec = { regions, width: project?.container?.original_width, height: project?.container?.original_height };
+  // Pass JSON over stdin to avoid platform-dependent quoting in child arguments.
+  const proc = spawnSync(pyInfo.command, [...pyInfo.prefixArgs, '-c', PREVIEW_SCRIPT, rawPath, previewPath], {
+    cwd: mtuDir, input: JSON.stringify(spec), encoding: 'utf8', windowsHide: true,
+    env: { ...process.env, PYTHONUTF8: '1' }, timeout: 30000,
+  });
+  if (proc.status !== 0 || !fs.existsSync(previewPath)) {
+    fs.rmSync(previewPath, { force: true });
+    throw new Error('预览生成失败: ' + (proc.error?.message || proc.stderr?.trim() || '无输出').slice(-300));
+  }
+  return { previewPath, rawPath, page: filename, regions };
+}
+
+function isCoordinatorAlive(manifestPath, manifest) {
+  const state = manifest.coordinator;
+  return state?.state === 'running' &&
+    activeWriters(writerDirectory(manifestPath)).some((ticket) => ticket.startsWith(state.pid + '-'));
+}
+
+function describeCoordinator(manifestPath, manifest) {
+  const state = manifest.coordinator || null;
+  const logPath = state?.logPath || path.join(manifest.batchDir, 'logs', 'coordinator.log');
+  const alive = isCoordinatorAlive(manifestPath, manifest);
+  return {
+    state: state?.state || 'idle',
+    alive,
+    pid: state?.pid ?? null,
+    stage: state?.progress?.stage || null,
+    remainingPages: state?.progress?.remainingPages ?? null,
+    logPath,
+    reason: state?.reason || null,
+  };
+}
+
+function coordinatorEvent(manifestPath, manifest) {
+  const state = manifest.coordinator;
+  if (state?.state === 'done') {
+    const diskCheck = inspectManifestRenderedIntegrity(manifest);
+    if (diskCheck.brokenWorks.length > 0) {
+      if (isCoordinatorAlive(manifestPath, manifest)) return null;
+      const logPath = state?.logPath || path.join(manifest.batchDir, 'logs', 'coordinator.log');
+      return {
+        event: 'blocked',
+        reason: `检测到 ${diskCheck.brokenWorks.length} 篇已完成作品在磁盘上缺少成品页或原图不完整，请用 start --manifest 重新核对并恢复渲染。`,
+        failed: diskCheck.brokenWorks.slice(0, 5).map(({ work, probed }) => ({
+          id: work.id,
+          status: probed.status,
+          missingOutputPages: probed.missingOutputPages,
+        })),
+        logPath,
+      };
+    }
+    const summary = summarizeManifest(manifest);
+    let originalPages = 0;
+    let outputPages = 0;
+    let translatedWorks = 0;
+    let passthroughWorks = 0;
+    for (const work of manifest.works || []) {
+      const rendered = inspectRenderedOutput(work.workDir, work.outputDir);
+      originalPages += rendered.rawPageCount;
+      outputPages += rendered.matchedPageCount;
+      if (work.status === 'rendered') {
+        const hasTranslation = work.translatedRegionCount !== undefined
+          ? Number(work.translatedRegionCount) > 0
+          : Number(work.regionCount || 0) > 0;
+        if (hasTranslation) translatedWorks += 1;
+        else passthroughWorks += 1;
+      }
+    }
+    return {
+      event: 'done',
+      totalWorks: summary.totalWorks,
+      totalPages: summary.totalPages,
+      originalPages,
+      outputPages,
+      rendered: summary.statusCounts.rendered || 0,
+      translatedWorks,
+      passthroughWorks,
+      skipped: summary.statusCounts.skipped || 0,
+      outputDir: manifest.translatedRoot,
+    };
+  }
+  if (state?.state === 'blocked') {
+    const summary = summarizeManifest(manifest);
+    return {
+      event: 'blocked',
+      reason: state.reason,
+      failed: summary.failedWorks.slice(0, 5).map(({ id, status }) => ({ id, status })),
+      logPath: state.logPath,
+    };
+  }
+  if (!isCoordinatorAlive(manifestPath, manifest)) {
+    const logPath = state?.logPath || path.join(manifest.batchDir, 'logs', 'coordinator.log');
+    return {
+      event: 'blocked',
+      reason: '协调进程未运行。用 start --manifest 或 next --wait-ms auto 自动恢复。',
+      logPath,
+    };
+  }
+  const batch = nextPendingBatch(manifest);
+  if (!batch || pendingSubmission(manifestPath, batch)) return null;
+  const { batchId, sourcePath, translatedPath, regions } = batch;
+  if (batch.status === 'qa_rejected') {
+    const rejected = batch.rejectedSubmissions?.at(-1);
+    const rejectedPath = rejected ? path.join(submissionDirectory(manifestPath, batch), rejected + '.json') : translatedPath;
+    return { event: 'qa_repair', batchId, sourcePath, translatedPath, qaPath: batch.qaPath, rejectedPath };
+  }
+  const ready = { event: 'batch_ready', batchId, sourcePath, translatedPath, regions, inlined: false };
+  try {
+    const source = fs.readFileSync(sourcePath, 'utf8');
+    if (source.length <= MAX_INLINE_BATCH_CHARS) {
+      return { ...ready, inlined: true, inlineSource: JSON.parse(source) };
+    }
+  } catch (err) {
+    ready.sourceError = err.message;
+  }
+  return ready;
+}
+
+function readWaitMs(args, defaultMs = 0) {
+  const value = args['wait-ms'] ?? defaultMs;
+  if (value === 'auto') return value;
+  const waitMs = Number(value);
+  if (value === true || !Number.isFinite(waitMs) || waitMs < 0) throw new Error('--wait-ms 需要 auto 或非负毫秒数');
+  return waitMs;
+}
+
+async function cmdNext(manifestPath, waitMs) {
+  const deadline = waitMs === 'auto' ? Infinity : Date.now() + waitMs;
+  while (true) {
+    const { absPath, manifest } = loadManifest(manifestPath);
+    const event = coordinatorEvent(absPath, manifest);
+    if (event) return event;
+    const left = deadline - Date.now();
+    if (left <= 0) return { event: 'waiting' };
+    await sleep(Math.min(500, left));
+  }
+}
+
+async function runCoordinator(args) {
+  const { absPath, manifest } = loadManifest(args.manifest);
+  const logPath = path.join(manifest.batchDir, 'logs', 'coordinator.log');
+  const state = manifest.coordinator = {
+    state: 'running',
+    pid: process.pid,
+    logPath,
+    fetchPausedUntil: manifest.coordinator?.fetchPausedUntil || 0,
+    fetchedSinceCooldown: manifest.coordinator?.fetchedSinceCooldown || 0,
+  };
+  const initialReconcile = reconcileRenderedWorksOnDisk(absPath, manifest);
+  if (initialReconcile.changed) {
+    saveManifest(absPath, manifest);
+  }
+  beginWaitStage(absPath, manifest, 'dispatch', 0);
+
+  try {
+    while (true) {
+      const batch = nextPendingBatch(manifest);
+      const queued = batch && pendingSubmission(absPath, batch);
+      if (queued) {
+        beginWaitStage(absPath, manifest, 'dispatch', 0);
+        const result = runQaUnpack(absPath, manifest, {
+          ...args, batch: batch.batchId, translated: queued.file, submissionId: queued.id, force: false,
+        });
+        process.stderr.write(JSON.stringify({
+          stage: result.stage, batchId: result.batchId, ok: result.ok, qaPath: result.qaPath,
+        }) + '\n');
+      }
+
+      const logTag = Date.now() + '-' + randomUUID().slice(0, 8);
+      runRenderStage(absPath, manifest, { ...args, 'retry-failed': false, logTag });
+      const extracted = runExtractStage(absPath, manifest, { ...args, 'retry-failed': false, logTag, reuseProject: true });
+      const fetchWorks = manifest.source?.mode === 'local' ? [] : manifest.works.filter((work) =>
+        work.status === 'planned' || (work.status === 'failed_fetch' && work.fetch?.retryAt)
+      );
+      // Leave the last batch open for pages that can still be fetched.
+      if (extracted.extractedNow || extracted.zeroRegionNow) beginWaitStage(absPath, manifest, 'dispatch', 0);
+      const packed = runPackSuperStage(absPath, manifest, { ...args, repack: false }, { holdTail: fetchWorks.length > 0 });
+      if (extracted.zeroRegionNow || packed.zeroRegionCount) continue;
+
+      const now = Date.now();
+      if (state.fetchPausedUntil <= now) {
+        const ready = fetchWorks.filter((work) => work.status === 'planned' || work.fetch.retryAt <= now);
+        if (ready.length > 0) {
+          const fetchBatchLimit = ready.length <= 35 ? ready.length : 30;
+          await runFetchStage(absPath, manifest, args, ready.slice(0, fetchBatchLimit));
+          continue;
+        }
+      }
+      if (manifest.works.every((work) => ['rendered', 'skipped'].includes(work.status))) {
+        const finalReconcile = reconcileRenderedWorksOnDisk(absPath, manifest);
+        if (finalReconcile.changed) {
+          saveManifest(absPath, manifest);
+          continue;
+        }
+        state.state = 'done';
+        break;
+      }
+      if (!nextPendingBatch(manifest) && fetchWorks.length === 0) {
+        state.state = 'blocked';
+        state.reason = '存在未完成作品。查看 status 或本地日志，修复后恢复协调进程。';
+        break;
+      }
+      if (fetchWorks.length > 0) {
+        const retryAt = fetchWorks.reduce((earliest, work) =>
+          Math.min(earliest, work.status === 'planned' ? now : work.fetch.retryAt), Infinity);
+        const resumeAt = Math.max(state.fetchPausedUntil, retryAt);
+        if (resumeAt > now && state.progress?.resumeAt !== resumeAt) {
+          beginWaitStage(absPath, manifest, 'fetch', fetchWorks.slice(0, 20).reduce((pages, work) =>
+            pages + (work.fetch?.missingPages?.length ?? (work.pageCount || 1)), 0), { resumeAt });
+        }
+      }
+      await sleep(500);
+    }
+  } catch (err) {
+    state.state = 'blocked';
+    state.reason = '本地处理出错。查看日志，修复后用 run 恢复。';
+    process.stderr.write(String(err.stack || err) + '\n');
+  }
+  saveManifest(absPath, manifest);
+  return coordinatorEvent(absPath, manifest);
+}
+
+function filterCoordinatorForwardArgs(rawArgs) {
+  const valueFlags = new Set(['--wait-ms', '--batch', '--translated', '--manifest']);
+  const boolFlags = new Set(['--background', '--auto-recover']);
+  const out = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const token = rawArgs[i];
+    const eqIdx = token.indexOf('=');
+    const flag = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
+    if (valueFlags.has(flag)) {
+      if (eqIdx < 0 && i + 1 < rawArgs.length) i++;
+      continue;
+    }
+    if (boolFlags.has(flag)) {
+      if (eqIdx < 0 && i + 1 < rawArgs.length && /^(true|false|1|0)$/i.test(rawArgs[i + 1])) i++;
+      continue;
+    }
+    out.push(token);
+  }
+  return out;
+}
+
+async function ensureCoordinatorRunning(manifestPath, { allowFromBlocked = false } = {}) {
+  const { absPath, manifest } = loadManifest(manifestPath);
+  const state = manifest.coordinator;
+  if (state?.state === 'done' && inspectManifestRenderedIntegrity(manifest).ok) {
+    return { absPath, started: false };
+  }
+  if (state?.state === 'blocked' && !allowFromBlocked) return { absPath, started: false };
+  if (isCoordinatorAlive(absPath, manifest)) return { absPath, started: false };
+  await startCoordinatorInBackground({ manifest: absPath });
+  return { absPath, started: true };
+}
+
+async function startCoordinatorInBackground(args) {
+  const { absPath, manifest } = loadManifest(args.manifest);
+  const logPath = path.join(manifest.batchDir, 'logs', 'coordinator.log');
+  fs.mkdirSync(path.dirname(logPath), { recursive: true });
+  const log = fs.openSync(logPath, 'a');
+  let worker;
+  try {
+    const forwardArgs = filterCoordinatorForwardArgs(process.argv.slice(3));
+    worker = spawn(process.execPath, [
+      __filename, 'run', ...forwardArgs, '--manifest', absPath, '--background=false',
+    ], {
+      detached: true, windowsHide: true, stdio: ['ignore', log, log],
+    });
+  } finally {
+    fs.closeSync(log);
+  }
+  await new Promise((resolve, reject) => {
+    worker.once('error', reject);
+    worker.once('spawn', resolve);
+  });
+  worker.unref();
+  // The worker publishes its PID before any synchronous OCR or network work.
+  const deadline = Date.now() + 5000;
+  while (true) {
+    const state = loadManifest(absPath).manifest.coordinator;
+    if (state?.pid === worker.pid) return { ok: true, pid: worker.pid, manifestPath: absPath, logPath };
+    if (worker.exitCode !== null || worker.signalCode || Date.now() >= deadline) {
+      throw new Error('协调进程未确认启动，详见 ' + logPath);
+    }
+    await sleep(25);
+  }
+}
+
 function printHelp() {
   console.log(`batch-pipeline.mjs — 大规模（百篇级/全集级）漫画翻译工程化批处理流水线
 
 用法:
   node batch-pipeline.mjs plan --series <系列URL/ID> [--order asc|desc] [--start-index 0] [--max-works N] [--out <根目录>]
   node batch-pipeline.mjs plan --user <作者URL/UID> [--type manga|illust|all] [--order asc|desc] [--max-works N]
+  node batch-pipeline.mjs plan --artworks <作品ID或URL逗号列表> [--user <作者URL/UID>] [--range 1-30] [--out <根目录>]
+  node batch-pipeline.mjs plan --id-file <编号清单路径> [--user <作者URL/UID>] [--range 1-30] [--out <根目录>]
   node batch-pipeline.mjs plan --local-dir <本地作者或多话目录> [--order asc|desc] [--max-works N]
+
+  node batch-pipeline.mjs start <plan 的来源参数或 --manifest manifest.json> [--wait-ms auto|N]
+  node batch-pipeline.mjs run --manifest <manifest.json> [--background]
+  node batch-pipeline.mjs next --manifest <manifest.json> [--wait-ms auto|N]
+  node batch-pipeline.mjs wait-window [--manifest <manifest.json>] [--batch <super_batch_NNN>]
+  node batch-pipeline.mjs submit --manifest <manifest.json> --batch <super_batch_NNN> [--translated <path|->] [--wait-ms auto|N]
 
   node batch-pipeline.mjs prepare --manifest <manifest.json> [--max-pages-per-bucket 60] [--max-chars 12000] [--max-regions 450]
   node batch-pipeline.mjs fetch --manifest <manifest.json> [--delay-ms 1400] [--retry-failed]
@@ -1856,6 +3367,7 @@ function printHelp() {
 
   node batch-pipeline.mjs qa-unpack --manifest <manifest.json> --batch <super_batch_001> [--translated <path>] [--force]
   node batch-pipeline.mjs render --manifest <manifest.json> [--max-pages-per-bucket 60] [--retry-failed]
+  node batch-pipeline.mjs preview --manifest <manifest.json> --work <ID> --page <文件名> [--regions 0,1|all]
   node batch-pipeline.mjs status --manifest <manifest.json>
   node batch-pipeline.mjs retry-failed --manifest <manifest.json>
 `);
@@ -1874,9 +3386,67 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0];
 
+  let releaseWriter;
+  const claimWriter = (manifestPath) => { releaseWriter = takeWriter(writerDirectory(manifestPath), '该 manifest 已有写入进程。使用 next 或 submit，待其退出后再运行其他写入命令。'); };
   try {
+    const background = cmd === 'run' && toBool(args.background, false);
+    if (['fetch', 'extract', 'pack-super', 'prepare', 'qa-unpack', 'render', 'retry-failed', 'run'].includes(cmd) && !background) {
+      claimWriter(loadManifest(args.manifest).absPath);
+    }
     if (cmd === 'plan') {
-      await cmdPlan(args);
+      console.log(JSON.stringify(await cmdPlan(args, claimWriter), null, 2));
+    } else if (cmd === 'start') {
+      const waitMs = readWaitMs(args, 'auto');
+      const startedAt = Date.now();
+      let manifestPath = args.manifest;
+      if (args.series || args.user || args['local-dir'] || args.artworks || args['id-file']) {
+        ({ manifestPath } = await cmdPlan(args, claimWriter));
+        releaseWriter();
+        releaseWriter = null;
+      }
+      if (!manifestPath) throw new Error('start 需要 plan 的来源参数或 --manifest');
+      const { absPath } = await ensureCoordinatorRunning(manifestPath, { allowFromBlocked: true });
+      const remaining = waitMs === 'auto' ? waitMs : Math.max(0, waitMs - (Date.now() - startedAt));
+      const event = await cmdNext(absPath, remaining);
+      console.log(JSON.stringify({ ...event, manifestPath: absPath }));
+    } else if (cmd === 'run') {
+      const result = background ? await startCoordinatorInBackground(args) : await runCoordinator(args);
+      console.log(JSON.stringify(result));
+      if (result.event === 'blocked') process.exitCode = 1;
+    } else if (cmd === 'next') {
+      const waitMs = readWaitMs(args);
+      const autoRecover = toBool(args['auto-recover'], waitMs === 'auto');
+      if (autoRecover) {
+        await ensureCoordinatorRunning(args.manifest, { allowFromBlocked: false });
+      }
+      console.log(JSON.stringify(await cmdNext(args.manifest, waitMs)));
+    } else if (cmd === 'wait-window') {
+      const { manifest } = args.manifest ? loadManifest(args.manifest) : {};
+      let progress;
+      if (args.batch) {
+        const batch = manifest?.superBatches?.[args.batch];
+        if (!batch) throw new Error('wait-window --batch 需要清单中已有的批次');
+        const workIds = new Set(batch.workIds);
+        const remainingPages = manifest.works
+          .filter(work => work.status === 'translated' ||
+            (workIds.has(work.id) && ['packed', 'qa_rejected'].includes(work.status)))
+          .reduce((pages, work) => pages + (work.pageCount || 1), 0);
+        progress = { stage: 'render', remainingPages };
+      } else {
+        progress = manifest ? observeWaitProgress(manifest) : { stage: 'catalog' };
+      }
+      console.log(JSON.stringify({ stage: progress.stage, outerWaitMs: getOuterWaitMs(progress) }));
+    } else if (cmd === 'submit') {
+      const waitMs = readWaitMs(args);
+      const submission = cmdSubmit(args);
+      if (args['wait-ms'] !== undefined) {
+        const autoRecover = toBool(args['auto-recover'], waitMs === 'auto');
+        if (autoRecover) {
+          await ensureCoordinatorRunning(args.manifest, { allowFromBlocked: false });
+        }
+      }
+      const event = args['wait-ms'] === undefined ? null : await cmdNext(args.manifest, waitMs);
+      console.log(JSON.stringify(event ? { ...event, submission } : submission));
     } else if (cmd === 'fetch') {
       const { absPath, manifest } = loadManifest(args.manifest);
       const res = await runFetchStage(absPath, manifest, args);
@@ -1888,15 +3458,20 @@ async function main() {
     } else if (cmd === 'pack-super') {
       const { absPath, manifest } = loadManifest(args.manifest);
       const res = runPackSuperStage(absPath, manifest, args);
-      console.log(JSON.stringify({ ok: true, stage: 'pack-super', manifestPath: absPath, ...res, summary: summarizeManifest(manifest) }, null, 2));
+      console.log(JSON.stringify({ ok: !res.failedCount, stage: 'pack-super', manifestPath: absPath, ...res, summary: summarizeManifest(manifest) }, null, 2));
     } else if (cmd === 'prepare') {
       await cmdPrepare(args);
     } else if (cmd === 'qa-unpack') {
-      cmdQaUnpack(args);
+      const { absPath, manifest } = loadManifest(args.manifest);
+      const result = runQaUnpack(absPath, manifest, args);
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.ok) process.exitCode = 1;
     } else if (cmd === 'render') {
       const { absPath, manifest } = loadManifest(args.manifest);
       const res = runRenderStage(absPath, manifest, args);
       console.log(JSON.stringify({ ok: res.failedNow === 0, stage: 'render', manifestPath: absPath, ...res, summary: summarizeManifest(manifest) }, null, 2));
+    } else if (cmd === 'preview') {
+      console.log(JSON.stringify(cmdPreview(args)));
     } else if (cmd === 'status') {
       cmdStatus(args);
     } else if (cmd === 'retry-failed') {
@@ -1907,7 +3482,9 @@ async function main() {
     }
   } catch (err) {
     console.error(JSON.stringify({ ok: false, stage: cmd || 'unknown', error: err.message || String(err) }, null, 2));
-    process.exit(1);
+    process.exitCode = 1;
+  } finally {
+    releaseWriter?.();
   }
 }
 

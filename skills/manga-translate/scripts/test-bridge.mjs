@@ -6,7 +6,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
+  IMAGE_EXTS,
   buildExtractConfig,
   buildInlinePayload,
   buildMtuLocalArgs,
@@ -14,10 +17,16 @@ import {
   createExtractTempOutputDir,
   findGlossaryPath,
   flattenNestedRenderOutput,
+  inspectWorkProject,
+  listWorkImages,
   resolveDefaultRenderOutput,
   packBatchSource,
   applyTranslationsToProject,
 } from './mtu-bridge.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const bridgeScript = path.join(__dirname, 'mtu-bridge.mjs');
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mtu-bridge-test-'));
 try {
@@ -29,6 +38,8 @@ try {
   // 构造 2 页模拟的 manga-translator-ui 工程 JSON
   const p1Img = path.join(tmpRoot, '001.jpg');
   const p2Img = path.join(tmpRoot, '002.jpg');
+  fs.writeFileSync(p1Img, 'raw1');
+  fs.writeFileSync(p2Img, 'raw2');
   const p1Json = path.join(jsonDir, '001_translations.json');
   const p2Json = path.join(jsonDir, '002_translations.json');
 
@@ -87,6 +98,32 @@ try {
   assert.equal(sourceDoc.pages[0].items[1].existing_dst, '旧译文');
   assert.equal(sourceDoc.pages[1].items[0].src, '行くぞ、\n相棒！');
 
+  const bridgeCli = (...args) => spawnSync(process.execPath, [bridgeScript, ...args], { encoding: 'utf8', windowsHide: true });
+  const single = bridgeCli('extract', '--input', p1Img, '--pack-only');
+  assert.equal(single.status, 0, single.stderr);
+  const singlePack = JSON.parse(single.stdout);
+  assert.deepEqual(JSON.parse(fs.readFileSync(singlePack.batchSourcePath)).pages.map(p => p.page), ['001.jpg']);
+  assert.notEqual(singlePack.batchSourcePath, packed.batchSourcePath);
+
+  const noJsonDir = path.join(tmpRoot, 'no-project');
+  fs.mkdirSync(noJsonDir);
+  fs.writeFileSync(path.join(noJsonDir, '001.jpg'), 'raw');
+  const missingPack = bridgeCli('extract', '--input', noJsonDir, '--pack-only');
+  assert.equal(missingPack.status, 1);
+  assert.deepEqual(JSON.parse(missingPack.stderr).missingPages, ['001.jpg']);
+
+  const incomplete = path.join(tmpRoot, 'incomplete.json');
+  fs.writeFileSync(incomplete, JSON.stringify({ '001.jpg': { 0: '部分译文' } }));
+  const originalBytes = fs.readFileSync(p1Json);
+  const partial = bridgeCli('apply', '--input', tmpRoot, '--translations', incomplete);
+  assert.equal(partial.status, 1);
+  const rejected = JSON.parse(partial.stderr).applied;
+  assert.equal(rejected.expectedRegions, 3);
+  assert.equal(rejected.missedRegionsCount, 2);
+  assert.equal(rejected.updatedPages, 0);
+  assert.deepEqual(fs.readFileSync(p1Json), originalBytes);
+  assert.ok(fs.existsSync(origTxt));
+
   // 2. 验证译文回填 + 旧 TXT 隔离 + skip_font_scaling 重置
   const transPath = path.join(tmpRoot, 'manga_translator_work', 'agy_batch_translated.json');
   fs.writeFileSync(
@@ -120,8 +157,11 @@ try {
     fontFamily: 'LXGW Marker Gothic',
   });
 
+  assert.equal(applied.expectedPages, 2);
+  assert.equal(applied.expectedRegions, 3);
   assert.equal(applied.updatedPages, 2);
   assert.equal(applied.updatedRegions, 3);
+  assert.equal(applied.missedRegionsCount, 0);
   assert.equal(applied.unmatchedPages.length, 0);
   assert.equal(applied.quarantinedTxtCount, 2);
   assert.equal(fs.existsSync(origTxt), false, '旧原文 TXT 应已被移出隔离');
@@ -249,6 +289,95 @@ try {
     assert.equal(fs.existsSync(tempOut), false);
   } finally {
     fs.rmSync(layoutRoot, { recursive: true, force: true });
+  }
+
+  // 8. 验证 inspectWorkProject 完整性判定与回填写入数量核对
+  const inspectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mtu-inspect-test-'));
+  try {
+    const inspectJsonDir = path.join(inspectDir, 'manga_translator_work', 'json');
+    fs.mkdirSync(inspectJsonDir, { recursive: true });
+    fs.writeFileSync(path.join(inspectDir, '001.png'), 'raw1', 'utf8');
+    fs.writeFileSync(path.join(inspectDir, '002.png'), 'raw2', 'utf8');
+    fs.writeFileSync(
+      path.join(inspectJsonDir, '001_translations.json'),
+      JSON.stringify({ [path.join(inspectDir, '001.png')]: { regions: [{ text: 'テスト', translation: '' }] } }),
+      'utf8'
+    );
+    // 缺 002 工程 JSON 时应判为不完整
+    const missingRes = inspectWorkProject(inspectDir);
+    assert.equal(missingRes.complete, false);
+    assert.deepEqual(missingRes.missingPages, ['002.png']);
+
+    // 截断损坏的 002 工程 JSON 应判为不完整并记录 invalidPages
+    fs.writeFileSync(path.join(inspectJsonDir, '002_translations.json'), '{"broken":', 'utf8');
+    const brokenRes = inspectWorkProject(inspectDir);
+    assert.equal(brokenRes.complete, false);
+    assert.equal(brokenRes.invalidPages.length, 1);
+    assert.equal(brokenRes.invalidPages[0].page, '002.png');
+
+    // 修复 002 为合法空气泡工程后应判为完整且统计真实气泡数为 1
+    fs.writeFileSync(
+      path.join(inspectJsonDir, '002_translations.json'),
+      JSON.stringify({ [path.join(inspectDir, '002.png')]: { regions: [] } }),
+      'utf8'
+    );
+    const okRes = inspectWorkProject(inspectDir);
+    assert.equal(okRes.complete, true);
+    assert.equal(okRes.regionCount, 1);
+
+    // 清空 001 的 regions 后提交原本有效的译文，applyTranslationsToProject 应报告 0 写入和 1 个未命中气泡
+    fs.writeFileSync(
+      path.join(inspectJsonDir, '001_translations.json'),
+      JSON.stringify({ [path.join(inspectDir, '001.png')]: { regions: [] } }),
+      'utf8'
+    );
+    const transMissingPath = path.join(inspectDir, 'trans.json');
+    fs.writeFileSync(
+      transMissingPath,
+      JSON.stringify({ pages: [{ page: '001.png', items: [{ id: 0, dst: '测试' }] }] }),
+      'utf8'
+    );
+    const zero = bridgeCli('extract', '--input', inspectDir, '--pack-only');
+    assert.equal(zero.status, 0, zero.stderr);
+    assert.equal(JSON.parse(zero.stdout).regionCount, 0);
+    const partialApply = applyTranslationsToProject({ inputPath: inspectDir, translationsPath: transMissingPath });
+    assert.equal(partialApply.expectedRegions, 0);
+    assert.equal(partialApply.updatedRegions, 0);
+    assert.equal(partialApply.missedRegionsCount, 1);
+
+    // 9. CLI 回归：apply 传入不存在的气泡 ID（写入 0 个）必须返回非 0 退出码与 ok:false
+    const applyCliFail = spawnSync(
+      process.execPath,
+      [bridgeScript, 'apply', '--input', inspectDir, '--translations', transMissingPath],
+      { encoding: 'utf8', windowsHide: true }
+    );
+    assert.equal(applyCliFail.status, 1, `存在未命中气泡时 CLI apply 应失败: stdout=${applyCliFail.stdout}`);
+    const applyFailJson = JSON.parse(applyCliFail.stderr || applyCliFail.stdout);
+    assert.equal(applyFailJson.ok, false);
+    assert.equal(applyFailJson.applied.updatedRegions, 0);
+    assert.equal(applyFailJson.applied.missedRegionsCount, 1);
+
+    // 恢复 001 的气泡后再次 CLI apply 应成功
+    fs.writeFileSync(
+      path.join(inspectJsonDir, '001_translations.json'),
+      JSON.stringify({ [path.join(inspectDir, '001.png')]: { regions: [{ text: 'テスト', translation: '' }] } }),
+      'utf8'
+    );
+    const applyCliOk = spawnSync(
+      process.execPath,
+      [bridgeScript, 'apply', '--input', inspectDir, '--translations', transMissingPath],
+      { encoding: 'utf8', windowsHide: true }
+    );
+    assert.equal(applyCliOk.status, 0, applyCliOk.stderr);
+    assert.equal(JSON.parse(applyCliOk.stdout).ok, true);
+
+    // 统一图片枚举支持 .gif/.tiff/.png
+    assert.equal(IMAGE_EXTS.has('.gif'), true);
+    fs.writeFileSync(path.join(inspectDir, '003.gif'), 'gif-bytes', 'utf8');
+    fs.writeFileSync(path.join(inspectDir, '004.tiff'), 'tiff-bytes', 'utf8');
+    assert.deepEqual(listWorkImages(inspectDir), ['001.png', '002.png', '003.gif', '004.tiff']);
+  } finally {
+    fs.rmSync(inspectDir, { recursive: true, force: true });
   }
 
   console.log('ALL TESTS PASSED:', { packed, applied, engine: cfgFromLocal.engine, inlineChars: inlineHit.chars });

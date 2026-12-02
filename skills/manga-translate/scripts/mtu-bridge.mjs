@@ -39,7 +39,7 @@ export function resolveLocalConfigPath({
 
 const LOCAL_CONFIG_PATH = resolveLocalConfigPath();
 
-export const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.avif', '.heic', '.tif', '.tiff']);
+export const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.avif', '.gif', '.heic', '.tif', '.tiff']);
 export const WORK_DIR_NAME = 'manga_translator_work';
 
 export function parseArgs(argv) {
@@ -71,8 +71,8 @@ export function toBool(val, defaultVal = false) {
   if (val === undefined || val === null) return defaultVal;
   if (typeof val === 'boolean') return val;
   const s = String(val).trim().toLowerCase();
-  if (['1', 'true', 'yes', 'on'].includes(s)) return true;
-  if (['0', 'false', 'no', 'off'].includes(s)) return false;
+  if (['1', 'true', 'yes', 'y', 'on'].includes(s)) return true;
+  if (['0', 'false', 'no', 'n', 'off'].includes(s)) return false;
   return defaultVal;
 }
 
@@ -89,7 +89,7 @@ export function loadLocalConfig() {
   }
 }
 
-function saveLocalConfig(cfg) {
+export function saveLocalConfig(cfg) {
   fs.mkdirSync(path.dirname(LOCAL_CONFIG_PATH), { recursive: true });
   fs.writeFileSync(LOCAL_CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
 }
@@ -174,7 +174,7 @@ export function detectPython(mtuDir) {
   }
 
   // 检查 uv 是否可用
-  const uvCheck = spawnSync('uv', ['--version'], { encoding: 'utf8', shell: isWin });
+  const uvCheck = spawnSync('uv', ['--version'], { encoding: 'utf8', shell: isWin, windowsHide: true });
   if (uvCheck.status === 0) {
     return { command: 'uv', prefixArgs: ['run', '--no-sync', 'python'] };
   }
@@ -186,7 +186,7 @@ export function detectGpuInfo() {
   const res = spawnSync(
     'nvidia-smi',
     ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader'],
-    { encoding: 'utf8', timeout: 5000 }
+    { encoding: 'utf8', timeout: 5000, windowsHide: true }
   );
   if (res.status === 0 && res.stdout.trim()) {
     return { available: true, info: res.stdout.trim() };
@@ -265,6 +265,7 @@ export function runMtuLocal({ mtuDir, pyInfo, inputPath, inputPaths, outputPath,
     cwd: mtuDir,
     encoding: 'utf8',
     maxBuffer: 32 * 1024 * 1024,
+    windowsHide: true,
     env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
   });
   const elapsedMs = Date.now() - start;
@@ -350,6 +351,122 @@ function extractImageDataEntry(rawObj) {
   return null;
 }
 
+function isWorkImage(dirPath, name) {
+  if (!IMAGE_EXTS.has(path.extname(name).toLowerCase())) return false;
+  try {
+    const stat = fs.statSync(path.join(dirPath, name));
+    return stat.isFile() && stat.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function listWorkImages(dirPath) {
+  if (!dirPath) return [];
+  try {
+    return fs.readdirSync(dirPath).filter(name => isWorkImage(dirPath, name)).sort(naturalCompare);
+  } catch {
+    return [];
+  }
+}
+
+export function readProjectPage(workRoot, page) {
+  const name = path.parse(page).name + '_translations.json';
+  const file = collectProjectJsonFiles(workRoot).find((candidate) => path.basename(candidate) === name);
+  return file ? extractImageDataEntry(JSON.parse(fs.readFileSync(file, 'utf8'))) : null;
+}
+
+/**
+ * 检验单篇作品目录的 OCR 工程完整性（预期原图页是否全部拥有有效可解析的 *_translations.json）
+ */
+export function inspectWorkProject(inputPath, onPage) {
+  const workRoot = resolveWorkRoot(inputPath);
+  const singleFile = path.resolve(inputPath) !== workRoot;
+  const rawImages = singleFile
+    ? [path.basename(inputPath)].filter(name => isWorkImage(workRoot, name))
+    : listWorkImages(workRoot);
+  const jsonFiles = collectProjectJsonFiles(workRoot);
+
+  const byStem = new Map();
+  const byStemLower = new Map();
+  for (const jf of jsonFiles) {
+    const stem = path.basename(jf).replace(/_translations\.json$/i, '');
+    byStem.set(stem, jf);
+    byStemLower.set(stem.toLowerCase(), jf);
+  }
+
+  const missingPages = [];
+  const invalidPages = [];
+  let validPageCount = 0;
+  let regionCount = 0;
+
+  for (const img of rawImages) {
+    const stem = path.parse(img).name;
+    const jf = byStem.get(stem) || byStemLower.get(stem.toLowerCase());
+    if (!jf) {
+      missingPages.push(img);
+      continue;
+    }
+    const relFile = path.relative(workRoot, jf).replace(/\\/g, '/');
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(jf, 'utf8'));
+    } catch (e) {
+      invalidPages.push({ page: img, file: relFile, error: `JSON 解析失败: ${e.message}` });
+      continue;
+    }
+    const entry = extractImageDataEntry(parsed);
+    if (!entry) {
+      invalidPages.push({ page: img, file: relFile, error: '工程 JSON 缺少有效的图像或 regions 结构' });
+      continue;
+    }
+    // The JSON filename has no image extension. Disambiguate same-stem pages by the recorded image key.
+    const storedPage = path.win32.basename(entry.key);
+    if (IMAGE_EXTS.has(path.extname(storedPage).toLowerCase()) &&
+        path.relative(path.join(workRoot, img), path.join(workRoot, storedPage)) !== '') {
+      invalidPages.push({ page: img, file: relFile, error: '工程 JSON 属于另一张图片: ' + storedPage });
+      continue;
+    }
+    validPageCount++;
+    onPage?.({ pageName: img, jf, relFile, stem, rawObj: parsed, entry });
+    for (const region of entry.regions) {
+      if (getRegionSourceText(region)) {
+        regionCount++;
+      }
+    }
+  }
+
+  return {
+    workRoot,
+    rawPageCount: rawImages.length,
+    jsonCount: jsonFiles.length,
+    validPageCount,
+    regionCount,
+    missingPages,
+    invalidPages,
+    complete: rawImages.length > 0 && missingPages.length === 0 && invalidPages.length === 0,
+  };
+}
+
+export function formatProjectIntegrityError(project) {
+  const parts = [];
+  if (project.rawPageCount === 0) {
+    parts.push('未找到有效原图');
+  }
+  if (project.missingPages?.length > 0) {
+    const sample = project.missingPages.slice(0, 5).join(', ');
+    parts.push(`缺少工程 JSON (${project.missingPages.length} 页: ${sample})`);
+  }
+  if (project.invalidPages?.length > 0) {
+    const sample = project.invalidPages
+      .slice(0, 3)
+      .map((item) => `${item.page}(${item.error})`)
+      .join('; ');
+    parts.push(`工程 JSON 损坏 (${project.invalidPages.length} 页: ${sample})`);
+  }
+  return parts.join('；') || 'OCR 工程不完整';
+}
+
 function getRegionSourceText(region) {
   if (!region || typeof region !== 'object') return '';
   if (typeof region.text === 'string' && region.text.trim()) {
@@ -418,32 +535,9 @@ export function flattenNestedRenderOutput(outputDir, inputBaseName) {
 /**
  * 将 manga_translator_work/json/*_translations.json 合并成极简整话批处理 JSON
  */
-export function packBatchSource(inputPath) {
-  const workRoot = resolveWorkRoot(inputPath);
-  const jsonFiles = collectProjectJsonFiles(workRoot);
-
+export function readBatchSource(inputPath) {
   const pages = [];
-  let totalRegions = 0;
-
-  for (const jf of jsonFiles) {
-    let parsed;
-    try {
-      parsed = JSON.parse(fs.readFileSync(jf, 'utf8'));
-    } catch (e) {
-      pages.push({
-        page: path.basename(jf).replace(/_translations\.json$/i, ''),
-        json_file: path.relative(workRoot, jf).replace(/\\/g, '/'),
-        error: `JSON 解析失败: ${e.message}`,
-        items: [],
-      });
-      continue;
-    }
-
-    const entry = extractImageDataEntry(parsed);
-    if (!entry) continue;
-
-    const stem = path.basename(jf).replace(/_translations\.json$/i, '');
-    const pageName = entry.key ? path.basename(entry.key) : stem;
+  const project = inspectWorkProject(inputPath, ({ pageName, relFile, stem, entry }) => {
     const items = [];
 
     entry.regions.forEach((region, idx) => {
@@ -458,35 +552,48 @@ export function packBatchSource(inputPath) {
         item.existing_dst = region.translation.replace(/\\n/g, '\n').trim();
       }
       items.push(item);
-      totalRegions++;
     });
 
     pages.push({
       page: pageName,
       stem,
-      json_file: path.relative(workRoot, jf).replace(/\\/g, '/'),
+      json_file: relFile,
       items,
     });
+  });
+  return { project, pages };
+}
+
+export function packBatchSource(inputPath) {
+  const { project, pages } = readBatchSource(inputPath);
+  const { workRoot, regionCount, invalidPages } = project;
+  if (!project.complete) {
+    return { ...project, pageCount: pages.length, batchSourcePath: null };
   }
 
-  const outPath = path.join(workRoot, WORK_DIR_NAME, 'agy_batch_source.json');
+  const sourceName = path.resolve(inputPath) === workRoot
+    ? 'agy_batch_source.json' : path.basename(inputPath) + '.agy_batch_source.json';
+  const outPath = path.join(workRoot, WORK_DIR_NAME, sourceName);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
 
   const payload = {
     version: 1,
     work_root: workRoot,
     page_count: pages.length,
-    region_count: totalRegions,
+    region_count: regionCount,
+    invalid_page_count: invalidPages.length,
     glossary_path: findGlossaryPath(workRoot),
     pages,
   };
   fs.writeFileSync(outPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
 
   return {
+    complete: true,
     batchSourcePath: outPath,
     workRoot,
     pageCount: pages.length,
-    regionCount: totalRegions,
+    regionCount,
+    invalidPages,
     glossaryPath: payload.glossary_path,
   };
 }
@@ -521,7 +628,7 @@ export function buildInlinePayload({ batchSourcePath, glossaryPath = null, maxCh
 /**
  * 隔离可能干扰 load_text 的旧 TXT 副文件，避免 _preprocess_load_text_mode 覆盖已写回的译文 JSON
  */
-export function quarantineInterferingTxtFiles(workRoot) {
+export function quarantineInterferingTxtFiles(workRoot, pageStem = null) {
   const workDir = path.join(workRoot, WORK_DIR_NAME);
   const backupDir = path.join(workDir, 'agy_backup_txt');
   const candidateDirs = [
@@ -546,6 +653,7 @@ export function quarantineInterferingTxtFiles(workRoot) {
       if (!isSidecarInRoot && !isSidecarInSubdir) {
         continue;
       }
+      if (pageStem !== null && path.parse(f).name.replace(/_(original|translated)$/i, '') !== pageStem) continue;
       const src = path.join(dir, f);
       if (!fs.statSync(src).isFile()) continue;
       fs.mkdirSync(backupDir, { recursive: true });
@@ -567,6 +675,7 @@ export function quarantineInterferingTxtFiles(workRoot) {
  */
 function normalizeTranslationLookup(transObj) {
   const byPage = new Map();
+  const entries = [];
 
   if (Array.isArray(transObj?.pages)) {
     for (const p of transObj.pages) {
@@ -579,12 +688,14 @@ function normalizeTranslationLookup(transObj) {
           }
         }
       }
+      const entry = { label: String(pageKeys[0] || ''), map, matched: false };
+      entries.push(entry);
       for (const k of pageKeys) {
-        byPage.set(String(k), map);
-        byPage.set(path.parse(String(k)).name, map);
+        byPage.set(String(k), entry);
+        byPage.set(path.parse(String(k)).name, entry);
       }
     }
-    return byPage;
+    return { byPage, entries };
   }
 
   if (transObj && typeof transObj === 'object') {
@@ -596,83 +707,100 @@ function normalizeTranslationLookup(transObj) {
           map.set(Number(idStr), text);
         }
       }
-      byPage.set(k, map);
-      byPage.set(path.parse(k).name, map);
+      const entry = { label: String(k), map, matched: false };
+      entries.push(entry);
+      byPage.set(k, entry);
+      byPage.set(path.parse(k).name, entry);
     }
   }
 
-  return byPage;
+  return { byPage, entries };
 }
 
 /**
  * 将 AGY 译文安全回填到每一页的 *_translations.json
  */
-export function applyTranslationsToProject({ inputPath, translationsPath, targetLang = 'CHS', fontFamily = null }) {
-  const workRoot = resolveWorkRoot(inputPath);
+export function applyTranslationsToProject({ inputPath, translationsPath, targetLang = 'CHS', fontFamily = null, force = false }) {
   const rawTrans = JSON.parse(fs.readFileSync(path.resolve(translationsPath), 'utf8'));
-  const lookup = normalizeTranslationLookup(rawTrans);
-  const jsonFiles = collectProjectJsonFiles(workRoot);
-
-  let updatedPages = 0;
-  let updatedRegions = 0;
+  const { byPage: lookup, entries: transEntries } = normalizeTranslationLookup(rawTrans);
+  const changes = [];
   const unmatchedPages = [];
-
-  for (const jf of jsonFiles) {
-    const rawObj = JSON.parse(fs.readFileSync(jf, 'utf8'));
-    const entry = extractImageDataEntry(rawObj);
-    if (!entry) continue;
-
-    const stem = path.basename(jf).replace(/_translations\.json$/i, '');
-    const pageName = entry.key ? path.basename(entry.key) : stem;
-    const relPath = path.relative(workRoot, jf).replace(/\\/g, '/');
-
-    const regionMap =
-      lookup.get(pageName) ||
-      lookup.get(stem) ||
-      lookup.get(relPath) ||
-      lookup.get(path.parse(pageName).name);
-
-    if (!regionMap || regionMap.size === 0) {
-      unmatchedPages.push(pageName);
-      continue;
-    }
-
-    let pageHit = 0;
-    entry.regions.forEach((region, idx) => {
-      if (!regionMap.has(idx)) return;
-      const dst = regionMap.get(idx);
-      region.translation = dst;
-      region.target_lang = targetLang;
-      if (fontFamily) {
-        // 避免提取阶段写入的旧默认字体（如 Arial Unicode MS）覆盖当前配置字体
-        region.font_family = fontFamily;
-      }
-      // 清除可能残留的渲染前备份字段，确保新译文生效
-      delete region.translation_raw;
-      pageHit++;
-      updatedRegions++;
+  const missedRegions = [];
+  let expectedPages = 0;
+  const project = inspectWorkProject(inputPath, ({ pageName, jf, relFile, stem, rawObj, entry }) => {
+    const trans = lookup.get(pageName) || lookup.get(stem) || lookup.get(relFile) || lookup.get(path.basename(entry.key));
+    if (trans) trans.matched = true;
+    const ids = new Set();
+    entry.regions.forEach((region, id) => {
+      if (getRegionSourceText(region)) ids.add(id);
     });
-
-    if (pageHit > 0) {
+    if (ids.size) {
+      expectedPages++;
+      if (!trans) unmatchedPages.push(pageName);
+    }
+    let hits = 0;
+    for (const id of ids) {
+      if (!trans?.map.has(id)) {
+        missedRegions.push({ page: pageName, regionId: id, reason: 'translation_missing' });
+        continue;
+      }
+      const region = entry.regions[id];
+      region.translation = trans.map.get(id);
+      region.target_lang = targetLang;
+      if (fontFamily) region.font_family = fontFamily;
+      delete region.translation_raw;
+      hits++;
+    }
+    for (const id of trans?.map.keys() || []) {
+      if (!ids.has(id)) missedRegions.push({ page: pageName, regionId: id, reason: 'region_not_found' });
+    }
+    if (hits) {
       if (entry.container) {
-        // 关键：强制按新译文重新执行智能字号缩放与排版
         entry.container.skip_font_scaling = false;
         entry.container.skip_text_replacements = false;
       }
-      fs.writeFileSync(jf, JSON.stringify(rawObj, null, 2) + '\n', 'utf8');
-      updatedPages++;
+      changes.push({ jf, rawObj, hits });
+    }
+  });
+  for (const trans of transEntries) {
+    if (trans.matched) continue;
+    for (const id of trans.map.keys()) {
+      missedRegions.push({ page: trans.label, regionId: id, reason: 'page_not_found' });
     }
   }
 
-  const movedTxt = quarantineInterferingTxtFiles(workRoot);
+  let updatedPages = 0;
+  let updatedRegions = 0;
+  let quarantinedTxtCount = 0;
+  if (project.complete && (force || !missedRegions.length)) {
+    for (const { jf, rawObj, hits } of changes) {
+      const tempFile = jf + '.tmp.' + process.pid;
+      try {
+        fs.writeFileSync(tempFile, JSON.stringify(rawObj, null, 2) + '\n', 'utf8');
+        fs.renameSync(tempFile, jf);
+      } finally {
+        fs.rmSync(tempFile, { force: true });
+      }
+      updatedPages++;
+      updatedRegions += hits;
+    }
+    const pageStem = path.resolve(inputPath) === project.workRoot ? null : path.parse(inputPath).name;
+    quarantinedTxtCount = quarantineInterferingTxtFiles(project.workRoot, pageStem).length;
+  }
 
   return {
-    workRoot,
-    totalJsonFiles: jsonFiles.length,
+    workRoot: project.workRoot,
+    projectComplete: project.complete,
+    ...(project.complete ? {} : { error: formatProjectIntegrityError(project) }),
+    totalJsonFiles: project.validPageCount,
+    expectedPages,
+    expectedRegions: project.regionCount,
     updatedPages,
     updatedRegions,
+    missedRegionsCount: missedRegions.length,
+    missedRegions,
     unmatchedPages,
-    quarantinedTxtCount: movedTxt.length,
+    quarantinedTxtCount,
   };
 }
 
@@ -767,8 +895,24 @@ export function buildExtractConfig({ baseCfg = {}, localCfg = {}, args = {}, use
   };
 }
 
+export function displayProxy(proxy) {
+  if (!proxy || !String(proxy).includes('@')) return proxy;
+  try {
+    const url = new URL(String(proxy).includes('://') ? proxy : 'http://' + proxy);
+    return url.protocol + '//' + url.host;
+  } catch {
+    return '(authenticated proxy)';
+  }
+}
+
+// curl diagnostics can quote all or part of a malformed proxy URL.
+export function curlDiagnostic(message, proxy) {
+  return String(proxy || '').includes('@') ? '代理请求失败（认证信息已隐藏）' : String(message || '').trim();
+}
+
 function sanitizeConfigForDisplay(cfg) {
   const copy = JSON.parse(JSON.stringify(cfg || {}));
+  if (copy.pixiv?.proxy) copy.pixiv.proxy = displayProxy(copy.pixiv.proxy);
   if (copy.pixiv?.phpsessid) {
     const s = String(copy.pixiv.phpsessid);
     copy.pixiv.phpsessid = s.length <= 10 ? '***' : `${s.slice(0, 6)}...${s.slice(-4)}`;
@@ -998,6 +1142,10 @@ function cmdExtract(args) {
   }
 
   const packed = packBatchSource(absInput);
+  if (!packed.complete) {
+    console.error(JSON.stringify({ ok: false, stage: 'extract', error: formatProjectIntegrityError(packed), ...packed }));
+    process.exit(1);
+  }
   const disableInline = toBool(args['no-inline'], false);
   const inlineMaxChars = disableInline
     ? 0
@@ -1048,7 +1196,30 @@ function cmdApply(args) {
     translationsPath: absTrans,
     targetLang,
     fontFamily: effectiveFontFamily,
+    force: toBool(args.force, false),
   });
+
+  const forceApply = toBool(args.force, false);
+  const expectedRegions = Number(applied.expectedRegions || 0);
+  const missedRegionsCount = Number(applied.missedRegionsCount || 0);
+  if (
+    !applied.projectComplete || (!forceApply &&
+    (missedRegionsCount > 0 || applied.updatedRegions !== expectedRegions))
+  ) {
+    console.error(
+      JSON.stringify(
+        {
+          ok: false,
+          stage: 'apply',
+          applied,
+          error: applied.error || `译文回填未完整覆盖工程气泡：预期写入 ${expectedRegions} 个，实际写入 ${applied.updatedRegions} 个（未命中 ${missedRegionsCount} 个）`,
+        },
+        null,
+        2
+      )
+    );
+    process.exit(1);
+  }
 
   const shouldRender = toBool(args.render, false);
   let cliRun = null;
@@ -1134,8 +1305,8 @@ function printHelp() {
 用法:
   node mtu-bridge.mjs doctor [--mtu-dir <dir>]
   node mtu-bridge.mjs config [--mtu-dir <dir>] [--target-lang CHS] [--use-gpu true|false] [--detector ctd|default] [--ocr mocr|48px] [--hybrid-ocr false] [--secondary-ocr mocr] [--yolo-obb true|false] [--export-psd false]
-  node mtu-bridge.mjs extract --input <漫画目录> [--mtu-dir <dir>] [--use-gpu true|false] [--detector ctd|default] [--ocr mocr|48px] [--hybrid-ocr true|false] [--pack-only]
-  node mtu-bridge.mjs apply --input <漫画目录> --translations <译文JSON> [--target-lang CHS] [--render] [--output <输出目录>] [--export-psd]
+  node mtu-bridge.mjs extract --input <漫画目录或图片> [--mtu-dir <dir>] [--use-gpu true|false] [--detector ctd|default] [--ocr mocr|48px] [--hybrid-ocr true|false] [--pack-only]
+  node mtu-bridge.mjs apply --input <漫画目录或图片> --translations <译文JSON> [--target-lang CHS] [--render] [--output <输出目录>] [--export-psd]
 `);
 }
 

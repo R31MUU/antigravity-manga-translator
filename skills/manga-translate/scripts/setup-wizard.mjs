@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { resolveLocalConfigPath } from './mtu-bridge.mjs';
+import { curlDiagnostic, displayProxy, loadLocalConfig, parseArgs, resolveLocalConfigPath, toBool } from './mtu-bridge.mjs';
 import { resolveProxy } from './pixiv-fetch.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -52,51 +52,8 @@ export const FONT_PRESETS = {
   },
 };
 
-function parseArgs(argv) {
-  const args = { _: [] };
-  for (let i = 0; i < argv.length; i++) {
-    const token = argv[i];
-    if (token.startsWith('--')) {
-      const eqIdx = token.indexOf('=');
-      if (eqIdx !== -1) {
-        args[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
-      } else {
-        const key = token.slice(2);
-        const next = argv[i + 1];
-        if (next && !next.startsWith('--')) {
-          args[key] = next;
-          i++;
-        } else {
-          args[key] = true;
-        }
-      }
-    } else {
-      args._.push(token);
-    }
-  }
-  return args;
-}
-
-function toBool(v, fallback = false) {
-  if (v === undefined || v === null) return fallback;
-  if (typeof v === 'boolean') return v;
-  const s = String(v).trim().toLowerCase();
-  if (['1', 'true', 'yes', 'y', 'on'].includes(s)) return true;
-  if (['0', 'false', 'no', 'n', 'off'].includes(s)) return false;
-  return fallback;
-}
-
-function loadLocalConfig() {
-  if (!fs.existsSync(LOCAL_CONFIG_PATH)) return {};
-  try {
-    return JSON.parse(fs.readFileSync(LOCAL_CONFIG_PATH, 'utf8'));
-  } catch {
-    return {};
-  }
-}
-
 function hasCommand(cmd, versionArgs = ['--version']) {
-  const res = spawnSync(cmd, versionArgs, { encoding: 'utf8', timeout: 5000 });
+  const res = spawnSync(cmd, versionArgs, { encoding: 'utf8', timeout: 5000, windowsHide: true });
   if (res.status === 0) {
     const firstLine = `${res.stdout || ''}\n${res.stderr || ''}`
       .split(/\r?\n/)
@@ -111,19 +68,24 @@ function detectGpu() {
   const res = spawnSync(
     'nvidia-smi',
     ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader'],
-    { encoding: 'utf8', timeout: 5000 }
+    { encoding: 'utf8', timeout: 5000, windowsHide: true }
   );
   if (res.status === 0 && (res.stdout || '').trim()) {
     const raw = res.stdout.trim().split(/\r?\n/)[0];
     const parts = raw.split(',').map((s) => s.trim());
     let maxCudaVersion = null;
-    const summaryRes = spawnSync('nvidia-smi', [], { encoding: 'utf8', timeout: 5000 });
+    const summaryRes = spawnSync('nvidia-smi', [], { encoding: 'utf8', timeout: 5000, windowsHide: true });
     if (summaryRes.status === 0 && summaryRes.stdout) {
       const m = summaryRes.stdout.match(/CUDA(?: UMD)? Version\s*:\s*(\d+(?:\.\d+)?)/i);
       if (m) maxCudaVersion = parseFloat(m[1]);
     }
     if (maxCudaVersion === null) {
-      const qRes = spawnSync('nvidia-smi', ['-q'], { encoding: 'utf8', timeout: 5000, maxBuffer: 4 * 1024 * 1024 });
+      const qRes = spawnSync('nvidia-smi', ['-q'], {
+        encoding: 'utf8',
+        timeout: 5000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+      });
       if (qRes.status === 0 && qRes.stdout) {
         const m = qRes.stdout.match(/CUDA(?: UMD)? Version\s*:\s*(\d+(?:\.\d+)?)/i);
         if (m) maxCudaVersion = parseFloat(m[1]);
@@ -359,9 +321,9 @@ function buildCurlArgs(proxy, extra = []) {
 
 function probeGithubApi(proxy) {
   const args = buildCurlArgs(proxy, ['--connect-timeout', '5', '--max-time', '10', MTU_RELEASE_API]);
-  const res = spawnSync('curl', args, { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
+  const res = spawnSync('curl', args, { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, windowsHide: true });
   if (res.status !== 0) {
-    return { reachable: false, latestTag: null, error: (res.stderr || '').trim().slice(0, 200) };
+    return { reachable: false, latestTag: null, error: curlDiagnostic(res.stderr, proxy).slice(0, 200) };
   }
   try {
     const json = JSON.parse(res.stdout || '{}');
@@ -378,9 +340,9 @@ function probeGithubApi(proxy) {
 
 function fetchLatestRelease(proxy) {
   const args = buildCurlArgs(proxy, ['--connect-timeout', '10', '--max-time', '30', MTU_RELEASE_API]);
-  const res = spawnSync('curl', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+  const res = spawnSync('curl', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, windowsHide: true });
   if (res.status !== 0) {
-    throw new Error(`无法获取 manga-translator-ui 最新 Release：${(res.stderr || res.stdout || '').trim().slice(0, 300)}`);
+    throw new Error(`无法获取 manga-translator-ui 最新 Release：${curlDiagnostic(res.stderr || res.stdout, proxy).slice(0, 300)}`);
   }
   return JSON.parse(res.stdout);
 }
@@ -400,9 +362,9 @@ function downloadWithResume(url, destPath, proxy) {
     destPath,
     url,
   ]);
-  const res = spawnSync('curl', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+  const res = spawnSync('curl', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, windowsHide: true });
   if (res.status !== 0) {
-    throw new Error(`下载失败 (${path.basename(destPath)}): ${(res.stderr || '').trim().slice(0, 300)}`);
+    throw new Error(`下载失败 (${path.basename(destPath)}): ${curlDiagnostic(res.stderr, proxy).slice(0, 300)}`);
   }
 }
 
@@ -453,12 +415,14 @@ function extractArchive(archivePath, targetDir) {
     const r = spawnSync('7z', ['x', archivePath, `-o${targetDir}`, '-y'], {
       encoding: 'utf8',
       maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true,
     });
     if (r.status === 0) return '7z';
   }
   const tarRes = spawnSync('tar', ['-xf', archivePath, '-C', targetDir], {
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
+    windowsHide: true,
   });
   if (tarRes.status === 0) return 'tar';
   throw new Error(
@@ -516,7 +480,7 @@ function cmdInspect(args) {
     gpu,
     disks,
     network: {
-      proxy: proxy || '(direct)',
+      proxy: displayProxy(proxy) || '(direct)',
       github,
     },
     alreadyInstalled: existing.length > 0,
@@ -594,7 +558,7 @@ function cmdInstallMtu(args) {
           dryRun: true,
           tag: release.tag_name,
           targetDir,
-          proxy: proxy || '(direct)',
+          proxy: displayProxy(proxy) || '(direct)',
           plan,
         },
         null,
@@ -645,6 +609,7 @@ function cmdInstallMtu(args) {
       cwd: targetDir,
       encoding: 'utf8',
       timeout: 30000,
+      windowsHide: true,
     });
     cliVerified = check.status === 0;
   }
@@ -779,7 +744,7 @@ function cmdFinalize(args) {
     String(args['stroke-width'] ?? 0.06),
   ];
 
-  const cfgRes = spawnSync(process.execPath, bridgeConfigArgs, { encoding: 'utf8' });
+  const cfgRes = spawnSync(process.execPath, bridgeConfigArgs, { encoding: 'utf8', windowsHide: true });
   if (cfgRes.status !== 0) {
     throw new Error(`写入桥接配置失败：${(cfgRes.stderr || cfgRes.stdout || '').trim()}`);
   }
@@ -788,13 +753,13 @@ function cmdFinalize(args) {
     const pixivArgs = [PIXIV_SCRIPT, 'config'];
     if (args['download-dir']) pixivArgs.push('--download-dir', path.resolve(args['download-dir']));
     if (args.proxy) pixivArgs.push('--proxy', String(args.proxy));
-    const pRes = spawnSync(process.execPath, pixivArgs, { encoding: 'utf8' });
+    const pRes = spawnSync(process.execPath, pixivArgs, { encoding: 'utf8', windowsHide: true });
     if (pRes.status !== 0) {
       throw new Error(`写入 Pixiv 配置失败：${(pRes.stderr || pRes.stdout || '').trim()}`);
     }
   }
 
-  const docRes = spawnSync(process.execPath, [BRIDGE_SCRIPT, 'doctor'], { encoding: 'utf8' });
+  const docRes = spawnSync(process.execPath, [BRIDGE_SCRIPT, 'doctor'], { encoding: 'utf8', windowsHide: true });
   let doctorReport = null;
   try {
     doctorReport = JSON.parse((docRes.stdout || '').trim());
@@ -821,6 +786,17 @@ function cmdFinalize(args) {
   process.exit(doctorReport?.ok ? 0 : 1);
 }
 
+function isCurrentSkillCopy(source, dest) {
+  const target = fs.lstatSync(dest, { throwIfNoEntry: false });
+  if (!target) return false;
+  const entry = fs.lstatSync(source);
+  if (entry.isDirectory() && target.isDirectory()) {
+    return fs.readdirSync(source).every(name => isCurrentSkillCopy(path.join(source, name), path.join(dest, name)));
+  }
+  return entry.isFile() && target.isFile() && entry.size === target.size &&
+    fs.readFileSync(source).equals(fs.readFileSync(dest));
+}
+
 function cmdLinkSkill(args) {
   const home = os.homedir();
   const targetMap = {
@@ -839,27 +815,67 @@ function cmdLinkSkill(args) {
     if (!dest) {
       throw new Error(`不支持的 --target: ${k}（可选：agents, codex, dsh, claude, all）`);
     }
-    if (path.resolve(dest).toLowerCase() === path.resolve(SKILL_DIR).toLowerCase()) {
+    const existing = fs.lstatSync(dest, { throwIfNoEntry: false });
+    const isLink = existing?.isSymbolicLink();
+    if (fs.existsSync(dest) && fs.realpathSync(dest) === fs.realpathSync(SKILL_DIR) && (!isLink || !forceCopy)) {
       linked.push({ target: k, path: dest, method: 'already_in_place' });
       continue;
     }
+    if (existing && !isLink && !existing.isDirectory()) {
+      throw new Error('Skill 目标不是目录: ' + dest);
+    }
+
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    if (fs.existsSync(dest)) {
-      fs.rmSync(dest, { recursive: true, force: true });
+    const existingCopy = existing?.isDirectory() && !isLink;
+    if (existingCopy && isCurrentSkillCopy(SKILL_DIR, dest)) {
+      linked.push({ target: k, path: dest, method: 'already_in_place' });
+      continue;
     }
+    const staging = fs.mkdtempSync(path.join(path.dirname(dest), '.manga-translate-install-'));
+    const next = path.join(staging, 'next');
+    const previous = path.join(staging, 'previous');
     let method = 'copy';
-    if (!forceCopy) {
-      try {
-        fs.symlinkSync(SKILL_DIR, dest, process.platform === 'win32' ? 'junction' : 'dir');
-        method = process.platform === 'win32' ? 'junction' : 'symlink';
-      } catch {
-        fs.cpSync(SKILL_DIR, dest, { recursive: true });
-        method = 'copy_fallback';
+    try {
+      if (!forceCopy && !existingCopy) {
+        try {
+          fs.symlinkSync(SKILL_DIR, next, process.platform === 'win32' ? 'junction' : 'dir');
+          method = process.platform === 'win32' ? 'junction' : 'symlink';
+        } catch {
+          method = 'copy_fallback';
+        }
       }
-    } else {
-      fs.cpSync(SKILL_DIR, dest, { recursive: true });
+      if (!fs.existsSync(next)) {
+        fs.cpSync(SKILL_DIR, next, { recursive: true });
+        if (existingCopy) {
+          // Carry local-only entries into the new copy without following destination symlinks.
+          fs.cpSync(dest, next, {
+            recursive: true, verbatimSymlinks: true,
+            filter(from, to) {
+              const target = fs.lstatSync(to, { throwIfNoEntry: false });
+              return !target || (target.isDirectory() && fs.lstatSync(from).isDirectory());
+            },
+          });
+        }
+      }
+      if (existing) fs.renameSync(dest, previous);
+      try {
+        fs.renameSync(next, dest);
+      } catch (err) {
+        if (existing) fs.renameSync(previous, dest);
+        throw err;
+      }
+      const record = { target: k, path: dest, method, source: SKILL_DIR };
+      if (existingCopy) {
+        // Preserve locally edited plugin files as well as the merged local-only files.
+        record.backupPath = previous;
+      } else if (isLink) {
+        fs.unlinkSync(previous);
+      }
+      linked.push(record);
+    } finally {
+      // Keep the old installation accessible even if rollback or backup publication fails.
+      if (!fs.lstatSync(previous, { throwIfNoEntry: false })) fs.rmSync(staging, { recursive: true, force: true });
     }
-    linked.push({ target: k, path: dest, method, source: SKILL_DIR });
   }
 
   console.log(JSON.stringify({ ok: true, stage: 'link-skill', linked }, null, 2));

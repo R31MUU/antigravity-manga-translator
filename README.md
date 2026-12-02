@@ -13,6 +13,7 @@ Pixiv 链接 / 本地漫画目录
    └─► [本地 GPU] manga-translator-ui（LaMa 消字修复 + 中文气泡智能排版嵌字）
 ```
 推荐使用主力模型中等思考强度
+
 ---
 
 ## 一键傻瓜式安装（全平台通用）
@@ -40,9 +41,9 @@ Pixiv 链接 / 本地漫画目录
 - **混合 OCR 与汉化组级排版预设**：
   - 默认 `default + 48px + secondary_ocr: mocr` 混合兜底（也可自由切换 `ctd` / `mocr`）。
   - 内置开源免费漫画字体一键安装（**狮尾圆体 Medium**、**霞鹜漫黑**，或系统自带字体），支持行距、描边、自动优化换行与去除行尾冗余标点。
-- **工程化大规模批处理流水线（`v1.5.0` 新增）**：
+- **工程化大规模批处理流水线（`v1.5.0` 新增，`v1.6.0` 升级）**：
   - 面向 **20 ~ 300+ 篇**的系列/作者全集，内置 `batch-pipeline.mjs` 实现**冷热解耦**：防风控下载、GPU 分桶 OCR/渲染（每桶 ~60 页单次加载模型，大幅削减冷启动与 8GB 显存压力）、自动 QA 门禁（拦截漏翻、缺项与假名残留）全部纯本地 0 Token 运行。
-  - 按 **12,000 字 / 450 气泡**将十几话合并为紧凑超级批次交由 Agent 批翻并滚动维护 `glossary.json`，百篇级总成本可压降 **90%+**，且所有进度持久化于 `_batch/manifest.json`，随时断点续传。
+  - 按 **12,000 字 / 450 气泡**合并待翻批次，滚动维护 `glossary.json`。Agent 可用 `start --series <系列ID>`、`--user <UID>`、`--artworks <ID列表>` 或 `--id-file <编号清单> --range 1-30` 建单、启动后台并等待首个事件，用 `submit --wait-ms auto`（原生支持紧凑二维数组、页级数组与 ID 字典三种译文格式）提交译文并等待下一项。`wait-window` 根据处理进度为 Codex 外层工具提供等待窗口。≤24,000 字符的批次直接内联返回原文和术语表，超限时按返回的 `sourcePath` 读取；`done` 事件自动附带原图与成品页数校验。疑难气泡可用 `preview` 生成局部 JPEG。新系列默认保存到 `_batch/series_<系列ID>/manifest.json`，指定作品清单保存到 `_batch/artworks_<hash>/manifest.json`，可用 `start --manifest <路径>` 恢复。
 - **规范统一归档结构**：自动整理为 `Manga/<作者名>_<UID>/{原图/<作品名>_<ID>, 中文翻译/<作品名>_<ID>-translated, glossary.json}`，无套娃子目录、无空目录残留。
 - **零外部 npm 依赖**：纯 Node.js ESM 原生实现，附 4 套离线单元测试。
 
@@ -65,6 +66,8 @@ git clone https://github.com/R31MUU/antigravity-manga-translator.git ~/.config/a
 # 注册到 ~/.agents/skills/manga-translate（Codex 与 dsh 通用；Claude Code 用 --target claude；全平台用 --target all）
 node ~/.config/antigravity-manga-translator/skills/manga-translate/scripts/setup-wizard.mjs link-skill --target agents
 ```
+
+重复注册已有的独立副本时，安装器会保留副本中的本地文件。更新涉及覆盖时，命令返回的 `backupPath` 指向完整旧副本。已同步的副本可重复注册。
 
 ### 2. 运行安装向导（体检 → 安装依赖 → 配字体 → 验收）
 
@@ -105,10 +108,10 @@ node skills/manga-translate/scripts/pixiv-fetch.mjs config --clear-cookie
 
 在任意已接入的 Agent 对话中直接用自然语言调用：
 
-- **列出作者作品**：`看看这个 Pixiv 作者最新的 10 篇漫画：https://www.pixiv.net/users/123456`
+- **列出作者作品 / 盘点未下载清单**：`看看这个 Pixiv 作者最新的 10 篇漫画：https://www.pixiv.net/users/123456` 或 `列出这个作者所有本机未下载的作品，从 001 开始编号`
 - **单篇下载并翻译**：`下载并翻译 https://www.pixiv.net/artworks/98765432`
 - **批量短漫（更省配额）**：`把 Pixiv 作者 123456 最新的 3 篇漫画下载下来并翻译成简体中文`
-- **大规模系列/全集工程化批翻（数十~数百篇）**：`用批处理流水线把 Pixiv 系列 https://www.pixiv.net/user/123456/series/789012 前 10 篇（或全集）下载、分桶 OCR、超级批次翻译并渲染归档`
+- **大规模系列/清单/全集工程化批翻（数十~数百篇）**：`用批处理流水线把 Pixiv 系列 https://www.pixiv.net/user/123456/series/789012 前 10 篇（或未下载清单前 30 篇）下载、分桶 OCR、超级批次翻译并渲染归档`
 
 ---
 
@@ -132,6 +135,7 @@ antigravity-manga-translator/
 ├── local-config.example.json        # 本地配置示例模板（脱敏）
 ├── .gitignore                       # 强制忽略 local-config.json 与日志
 ├── LICENSE                          # MIT License
+├── CHANGELOG.md                     # 版本更新日志
 ├── README.md
 └── skills/
     └── manga-translate/             # 符合通用 Agent Skills 规范（可直接链接至 ~/.agents/skills/）

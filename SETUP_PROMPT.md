@@ -25,7 +25,7 @@
   ```bash
   node "<仓库目录>/skills/manga-translate/scripts/setup-wizard.mjs" link-skill --target agents
   ```
-  （若为 Claude Code，将 `agents` 换为 `claude`；若希望多端同时生效可用 `--target all`。）
+  Claude Code 使用 `--target claude`，多端注册可用 `--target all`。若更新了已有独立副本，向用户提供返回的 `backupPath`，便于找回曾手工编辑的插件文件。
 
 ---
 

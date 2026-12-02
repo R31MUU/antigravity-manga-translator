@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   resolveLocalConfigPath,
 } from './mtu-bridge.mjs';
@@ -61,6 +63,26 @@ assert.equal(
 // 3. 验证已有 manga-translator-ui 目录扫描（含嵌套目录与去重）
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mtu-setup-test-'));
 try {
+  const env = { ...process.env, USERPROFILE: tmpRoot, HOME: tmpRoot };
+  const options = { env, encoding: 'utf8', windowsHide: true };
+  const homeCheck = spawnSync(process.execPath, ['-p', 'require("node:os").homedir()'], options);
+  assert.equal(homeCheck.stdout.trim(), tmpRoot);
+  const installed = path.join(tmpRoot, '.codex', 'skills', 'manga-translate');
+  const nestedFile = path.join(installed, 'scripts', 'local-only.txt');
+  fs.mkdirSync(path.dirname(nestedFile), { recursive: true });
+  fs.writeFileSync(nestedFile, 'local notes');
+  fs.writeFileSync(path.join(installed, 'SKILL.md'), 'local edits');
+  const args = [fileURLToPath(new URL('./setup-wizard.mjs', import.meta.url)), 'link-skill', '--target', 'codex', '--copy'];
+  const update = spawnSync(process.execPath, args, options);
+  assert.equal(update.status, 0, update.stderr);
+  const record = JSON.parse(update.stdout).linked[0];
+  assert.equal(record.method, 'copy');
+  assert.equal(fs.readFileSync(nestedFile, 'utf8'), 'local notes');
+  assert.equal(fs.readFileSync(path.join(record.backupPath, 'SKILL.md'), 'utf8'), 'local edits');
+  const again = spawnSync(process.execPath, args, options);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(JSON.parse(again.stdout).linked[0].method, 'already_in_place');
+
   const fakeMtu = path.join(tmpRoot, 'manga-translator-ui');
   fs.mkdirSync(path.join(fakeMtu, 'manga_translator'), { recursive: true });
   fs.mkdirSync(path.join(fakeMtu, 'packaging', 'python'), { recursive: true });
