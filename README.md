@@ -12,7 +12,9 @@ Pixiv 链接 / 本地漫画目录
    ├─► [当前 Agent] 整话纯文本翻译 + OCR 纠错 + 跨话 glossary.json（不喂原图）
    └─► [本地 GPU] manga-translator-ui（LaMa 消字修复 + 中文气泡智能排版嵌字）
 ```
-推荐使用主力模型中等思考强度
+推荐使用主力模型中等思考强度。
+
+> **宿主推荐说明**：目前仅针对 **Antigravity** 与 **OpenAI Codex** 做了专项省配额、动态等待与防截断优化；**DeepSeek Harness (`dsh`)** 与 **Claude Code** 虽可按通用 Skill 运行，但实际使用可能会消耗更多 Token，**推荐优先使用 Codex 或 Antigravity**。
 
 ---
 
@@ -43,7 +45,7 @@ Pixiv 链接 / 本地漫画目录
   - 内置开源免费漫画字体一键安装（**狮尾圆体 Medium**、**霞鹜漫黑**，或系统自带字体），支持行距、描边、自动优化换行与去除行尾冗余标点。
 - **工程化大规模批处理流水线（`v1.5.0` 新增，`v1.6.0` 升级）**：
   - 面向 **20 ~ 300+ 篇**的系列/作者全集，内置 `batch-pipeline.mjs` 实现**冷热解耦**：防风控下载、GPU 分桶 OCR/渲染（每桶 ~60 页单次加载模型，大幅削减冷启动与 8GB 显存压力）、自动 QA 门禁（拦截漏翻、缺项与假名残留）全部纯本地 0 Token 运行。
-  - 按 **12,000 字 / 450 气泡**合并待翻批次，滚动维护 `glossary.json`。Agent 可用 `start --series <系列ID>`、`--user <UID>`、`--artworks <ID列表>` 或 `--id-file <编号清单> --range 1-30` 建单、启动后台并等待首个事件，用 `submit --wait-ms auto`（原生支持紧凑二维数组、页级数组与 ID 字典三种译文格式）提交译文并等待下一项。`wait-window` 根据处理进度为 Codex 外层工具提供等待窗口。≤24,000 字符的批次直接内联返回原文和术语表，超限时按返回的 `sourcePath` 读取；`done` 事件自动附带原图与成品页数校验。疑难气泡可用 `preview` 生成局部 JPEG。新系列默认保存到 `_batch/series_<系列ID>/manifest.json`，指定作品清单保存到 `_batch/artworks_<hash>/manifest.json`，可用 `start --manifest <路径>` 恢复。
+  - 按 **14.5 KB UTF-8 / 12,000 字 / 450 气泡**（默认）合并待翻批次，滚动维护 `glossary.json`，天然避开读文件体积截断。Agent 可用 `start --series <系列ID>`、`--user <UID>`、`--artworks <ID列表>` 或 `--id-file <编号清单> --range 1-30` 建单、启动后台并等待首个事件，用 `submit --wait-ms auto`（原生支持紧凑二维数组、页级数组、ID 字典及源文件同款 `works` 数组译文，省略 `--translated` 自动读取批次默认路径）提交译文并等待下一项。`wait-window` 与 `batch_ready.submitWaitMs` 按处理进度提供动态软上限等待窗口。完整事件 JSON 默认 ≤9 KB UTF-8（可用 `--inline-max-bytes` 调整，如 Codex 可设为 `24000`）时直接内联返回原文和术语表，超限时按返回的 `sourcePath` 读取；`done` 事件自动附带原图与成品页数校验。疑难气泡可用 `preview` 生成局部 JPEG。新系列默认保存到 `_batch/series_<系列ID>/manifest.json`，指定作品清单保存到 `_batch/artworks_<hash>/manifest.json`，可用 `start --manifest <路径>` 恢复。
 - **规范统一归档结构**：自动整理为 `Manga/<作者名>_<UID>/{原图/<作品名>_<ID>, 中文翻译/<作品名>_<ID>-translated, glossary.json}`，无套娃子目录、无空目录残留。
 - **零外部 npm 依赖**：纯 Node.js ESM 原生实现，附 4 套离线单元测试。
 
@@ -139,7 +141,9 @@ antigravity-manga-translator/
 ├── README.md
 └── skills/
     └── manga-translate/             # 符合通用 Agent Skills 规范（可直接链接至 ~/.agents/skills/）
-        ├── SKILL.md                 # 跨端 5 Calls 省配额翻译工作流
+        ├── SKILL.md                 # 跨端省配额核心翻译工作流（瘦身常驻版）
+        ├── references/
+        │   └── advanced-and-troubleshooting.md  # 按需查阅的配置、Codex 等待样板与排错参考
         └── scripts/
             ├── setup-wizard.mjs     # 环境体检、跨端注册、自动装依赖与配字体脚本
             ├── mtu-bridge.mjs       # manga-translator-ui 本地批处理桥接脚本

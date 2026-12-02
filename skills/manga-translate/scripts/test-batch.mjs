@@ -8,6 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import {
+  BATCH_OUTPUT_FORMAT_HINT,
+  DEFAULT_MAX_BYTES_PER_BATCH,
+  DEFAULT_MAX_INLINE_BATCH_BYTES,
   MAX_INLINE_BATCH_CHARS,
   buildGpuBuckets,
   buildSuperBatches,
@@ -18,6 +21,7 @@ import {
   inspectRenderedOutput,
   makeLocalWorkId,
   mergeGlossaryTerms,
+  normalizeTranslatedWorks,
   parseArtworkIdsFromText,
   parseRangeArg,
   readGlossaryObject,
@@ -492,6 +496,8 @@ try {
       assert.equal(ready.manifestPath, coordPath);
       assert.equal(ready.batchId, 'super_batch_001');
       assert.deepEqual(result('wait-window', ['--batch', ready.batchId]), { stage: 'render', outerWaitMs: 144000 });
+      assert.equal(ready.submitWaitMs, 144000, 'batch_ready 应直接附带与 wait-window --batch 一致的 submitWaitMs');
+      assert.equal(ready.outputFormat, BATCH_OUTPUT_FORMAT_HINT, 'batch_ready 应附带紧凑译文格式提示');
       assert.equal(ready.inlined, true);
       assert.equal(ready.previewRoots, undefined, 'batch_ready 应省略冗余的 previewRoots');
       const previewArgs = ['--work', '1004', '--page', '002.png', '--mtu-dir', fakeMtu];
@@ -505,11 +511,24 @@ try {
       assert.deepEqual(ready.inlineSource, JSON.parse(source));
       assert.deepEqual(ready.inlineSource.works.map(({ w }) => w), ['1002', '1004']);
       assert.ok(MAX_INLINE_BATCH_CHARS >= 24000);
-      fs.writeFileSync(ready.sourcePath, JSON.stringify({ ...ready.inlineSource, glossary: { medium: '字'.repeat(12000) } }));
-      const mediumInlined = result('next');
-      assert.equal(mediumInlined.inlined, true, '12KB 批次应保持内联，避免多余读取轮次');
-      fs.writeFileSync(ready.sourcePath, JSON.stringify({ ...ready.inlineSource, glossary: { long: '字'.repeat(MAX_INLINE_BATCH_CHARS + 500) } }));
-      const oversized = result('next');
+      assert.ok(DEFAULT_MAX_INLINE_BATCH_BYTES > 0 && DEFAULT_MAX_INLINE_BATCH_BYTES <= 9500);
+      // <=9KB UTF-8 默认保持内联
+      fs.writeFileSync(ready.sourcePath, JSON.stringify({ ...ready.inlineSource, glossary: { small: '字'.repeat(2000) } }));
+      const smallInlined = result('next');
+      assert.equal(smallInlined.inlined, true, '<=9KB UTF-8 批次应保持内联');
+      assert.ok(Buffer.byteLength(JSON.stringify(smallInlined), 'utf8') <= DEFAULT_MAX_INLINE_BATCH_BYTES);
+      // 约 11KB UTF-8（字符数仅 ~3800）默认不内联以防 10KB 终端截断，但显式 --inline-max-bytes 24000 可开启内联
+      fs.writeFileSync(ready.sourcePath, JSON.stringify({ ...ready.inlineSource, glossary: { medium: '字'.repeat(3600) } }));
+      const mediumDefault = result('next');
+      assert.equal(mediumDefault.inlined, false, '超过默认 9KB UTF-8 上限时应回落文件路径，避免终端截断');
+      assert.equal(mediumDefault.inlineSource, undefined);
+      const mediumForced = result('next', ['--inline-max-bytes', '24000']);
+      assert.equal(mediumForced.inlined, true, '显式提高 --inline-max-bytes 时应允许内联');
+      const disabledInline = result('next', ['--inline-max-bytes', '0']);
+      assert.equal(disabledInline.inlined, false, '--inline-max-bytes 0 应禁用内联');
+      // 超过 MAX_INLINE_BATCH_CHARS 即使调大字节上限也不内联
+      fs.writeFileSync(ready.sourcePath, JSON.stringify({ ...ready.inlineSource, glossary: { long: 'a'.repeat(MAX_INLINE_BATCH_CHARS + 500) } }));
+      const oversized = result('next', ['--inline-max-bytes', '100000']);
       assert.equal(oversized.inlined, false);
       assert.equal(oversized.sourcePath, ready.sourcePath);
       assert.equal(oversized.inlineSource, undefined);
@@ -526,6 +545,7 @@ try {
       const repair = result('submit', [...submitArgs, '--wait-ms', 'auto']);
       assert.equal(repair.submission.status, 'queued');
       assert.equal(repair.event, 'qa_repair');
+      assert.equal(repair.submitWaitMs, 144000, 'qa_repair 应附带动态 submitWaitMs');
       assert.deepEqual(JSON.parse(fs.readFileSync(repair.qaPath, 'utf8')).errors.map(({ id }) => id), [0]);
       assert.equal(result('submit', submitArgs).status, 'qa_rejected');
 
@@ -1331,6 +1351,160 @@ try {
       runBatch(['plan', '--local-dir', collideAuthor, '--start-index', '1', '--max-works', '1', '--manifest', sliceBPath]);
       const sliceBManifest = JSON.parse(fs.readFileSync(sliceBPath, 'utf8'));
       assert.equal(sliceBManifest.works[0].id, idB);
+    }
+
+    // 8.15 回归：按 UTF-8 序列化字节上限自动切分超级批次（默认 14.5KB，避免撞 16KB 读文件阈值）+ 单篇超限不拆话 + --max-bytes 参数
+    {
+      assert.ok(DEFAULT_MAX_BYTES_PER_BATCH > 0 && DEFAULT_MAX_BYTES_PER_BATCH < 16000);
+      // 构造 8 篇日文作品：总字数约 4800（<12000）、总气泡 160（<450），但 UTF-8 序列化体积远超 14.5KB
+      const cjkWorks = Array.from({ length: 8 }, (_, wi) => ({
+        id: String(8001 + wi),
+        title: `日本語タイトル第${wi + 1}話`,
+        pages: [
+          {
+            page: '001.png',
+            items: Array.from({ length: 20 }, (_, bi) => ({
+              id: bi,
+              dir: 'v',
+              src: `第${wi + 1}話の長いセリフテスト文字列です_${String(bi).padStart(2, '0')}あいうえおかきくけこ`,
+            })),
+          },
+        ],
+      }));
+      const byteSplit = buildSuperBatches(cjkWorks, { glossaryTerms: { アリス: '爱丽丝' } });
+      assert.ok(byteSplit.batches.length >= 2, `UTF-8 超过 ${DEFAULT_MAX_BYTES_PER_BATCH}B 时应自动拆批`);
+      for (const b of byteSplit.batches) {
+        const realBytes = Buffer.byteLength(serializeSuperBatchCompact(b.payload), 'utf8');
+        assert.equal(b.bytes, realBytes);
+        assert.ok(realBytes <= DEFAULT_MAX_BYTES_PER_BATCH, `单批 ${b.batchId} (${realBytes}B) 不应超过默认上限 ${DEFAULT_MAX_BYTES_PER_BATCH}B`);
+      }
+
+      // 单篇自身超过 maxBytes 时仍完整保留在同一批，严禁拆跨同一话
+      const singleHuge = buildSuperBatches([cjkWorks[0]], { maxBytes: 1200 });
+      assert.equal(singleHuge.batches.length, 1);
+      assert.deepEqual(singleHuge.batches[0].workIds, ['8001']);
+
+      // CLI --max-bytes 与 manifest 持久化生效
+      const bytesAuthor = path.join(regRoot, 'max_bytes_cli');
+      for (const [idx, folder] of ['作品A_8101', '作品B_8102', '作品C_8103'].entries()) {
+        const wDir = path.join(bytesAuthor, '原图', folder);
+        const jDir = path.join(wDir, 'manga_translator_work', 'json');
+        fs.mkdirSync(jDir, { recursive: true });
+        fs.writeFileSync(path.join(wDir, '001.png'), `raw-${idx}`);
+        fs.writeFileSync(
+          path.join(jDir, '001_translations.json'),
+          JSON.stringify({
+            [path.join(wDir, '001.png')]: {
+              regions: Array.from({ length: 12 }, (_, r) => ({
+                text: `これは長い日本語セリフテスト_${idx}_${r}_あいうえおかきくけこさしすせそ`,
+                translation: '',
+                direction: 'v',
+              })),
+            },
+          })
+        );
+      }
+      const bytesPlan = JSON.parse(runBatch(['plan', '--local-dir', bytesAuthor, '--max-bytes', '2000']).stdout);
+      const bytesPack = JSON.parse(runBatch(['pack-super', '--manifest', bytesPlan.manifestPath]).stdout);
+      assert.ok(bytesPack.createdBatches.length >= 2, 'CLI --max-bytes=2000 应拆成多批');
+      for (const cb of bytesPack.createdBatches) {
+        assert.ok(cb.bytes > 0 && cb.bytes <= 2000, `CLI 打包批次 ${cb.batchId} (${cb.bytes}B) 应满足 --max-bytes=2000`);
+      }
+      const bytesManifest = JSON.parse(fs.readFileSync(bytesPlan.manifestPath, 'utf8'));
+      assert.equal(bytesManifest.settings.maxBytesPerBatch, 2000);
+      assert.equal(bytesManifest.superBatches.super_batch_001.bytes, bytesPack.createdBatches[0].bytes);
+    }
+
+    // 8.16 兼容源文件同款 works 数组译文格式（含二元组/三元组/对象/字符串数组）并维持严格 QA 拦截
+    {
+      const srcBatch = {
+        batchId: 'super_batch_compat',
+        works: [
+          {
+            w: '96036459',
+            title: '测试话1',
+            pages: [
+              { p: '001.png', t: [[0, 'v', 'こんにちは'], [1, 'h', 'ありがとう']] },
+              { p: '002.png', t: [[0, 'v', 'おやすみ']] },
+            ],
+          },
+          {
+            w: '96036460',
+            title: '测试话2',
+            pages: [
+              { p: '001.png', t: [[0, 'v', 'おはよう'], [1, 'v', 'いってきます']] },
+            ],
+          },
+        ],
+      };
+
+      // 数组写法：二元组 [id, dst]、三元组 [id, dir, dst]、纯字符串数组混用
+      const arrayStyleTranslated = {
+        batchId: 'super_batch_compat',
+        works: [
+          {
+            w: '96036459',
+            pages: [
+              { p: '001.png', t: [[0, '你好'], [1, '谢谢']] },
+              { p: '002.png', t: [[0, 'v', '晚安']] },
+            ],
+          },
+          {
+            id: '96036460',
+            pages: [
+              { page: '001.png', t: ['早上好', '我出门了'] },
+            ],
+          },
+        ],
+      };
+      const qaArrayOk = evaluateSuperBatchQa({ sourceBatch: srcBatch, translatedBatch: arrayStyleTranslated });
+      assert.equal(qaArrayOk.ok, true, `数组写法应直接通过 QA: ${JSON.stringify(qaArrayOk.errors)}`);
+      assert.equal(qaArrayOk.normalizedByWork.get('96036459').pages[0].items[0].dst, '你好');
+      assert.equal(qaArrayOk.normalizedByWork.get('96036459').pages[1].items[0].dst, '晚安');
+      assert.equal(qaArrayOk.normalizedByWork.get('96036460').pages[0].items[1].dst, '我出门了');
+
+      // 半混合写法（顶层对象 + 内部 pages 数组 + 对象气泡）
+      const mixedTranslated = {
+        batchId: 'super_batch_compat',
+        works: {
+          '96036459': {
+            pages: [
+              { p: '001.png', regions: [{ id: 0, dst: '你好' }, { id: 1, text: '谢谢' }] },
+              { p: '002.png', t: { '0': '晚安' } },
+            ],
+          },
+          '96036460': [['早上好', '我出门了']],
+        },
+      };
+      const qaMixedOk = evaluateSuperBatchQa({ sourceBatch: srcBatch, translatedBatch: mixedTranslated });
+      assert.equal(qaMixedOk.ok, true, `半混合写法应直接通过 QA: ${JSON.stringify(qaMixedOk.errors)}`);
+
+      // 数组写法下的重复 ID、多出气泡、假名残留仍须严格拦截
+      const badArrayTranslated = {
+        batchId: 'super_batch_compat',
+        works: [
+          {
+            w: '96036459',
+            pages: [
+              { p: '001.png', t: [[0, '你好'], [0, '重复'], [1, 'こんにちは']] },
+              { p: '002.png', t: [[0, '晚安'], [9, '多出气泡']] },
+            ],
+          },
+          {
+            w: '96036460',
+            pages: [{ p: '001.png', t: [[0, '早上好'], [1, '我出门了']] }],
+          },
+          { w: '96036460', pages: [] },
+        ],
+      };
+      const qaBad = evaluateSuperBatchQa({ sourceBatch: srcBatch, translatedBatch: badArrayTranslated });
+      assert.equal(qaBad.ok, false);
+      const badCodes = new Set(qaBad.errors.map((e) => e.code));
+      assert.ok(badCodes.has('DUPLICATE_REGION'), '应拦截重复气泡 ID');
+      assert.ok(badCodes.has('KANA_RESIDUE'), '应拦截假名残留');
+      assert.ok(badCodes.has('EXTRA_REGION'), '应拦截多余气泡');
+      assert.ok(badCodes.has('DUPLICATE_WORK'), '应拦截重复作品 ID');
+      assert.equal(normalizeTranslatedWorks(null).works, null);
     }
   }
 

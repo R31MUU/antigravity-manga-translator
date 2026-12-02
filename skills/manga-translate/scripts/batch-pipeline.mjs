@@ -63,6 +63,8 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const MAX_INLINE_BATCH_CHARS = 24000;
+export const DEFAULT_MAX_INLINE_BATCH_BYTES = 9000;
+export const BATCH_OUTPUT_FORMAT_HINT = '{"works":{"<w>":[["译文"]]}}';
 const WAIT_POLICY = {
   catalog: { graceMs: 300000, pageMs: 0 },
   dispatch: { graceMs: 60000, pageMs: 0 },
@@ -83,6 +85,7 @@ export function getOuterWaitMs(progress, now = Date.now()) {
 export const DEFAULT_MAX_PAGES_PER_BUCKET = 60;
 export const DEFAULT_MAX_CHARS_PER_BATCH = 12000;
 export const DEFAULT_MAX_REGIONS_PER_BATCH = 450;
+export const DEFAULT_MAX_BYTES_PER_BATCH = 14500;
 export const DEFAULT_CIRCUIT_BREAKER_LIMIT = 3;
 
 const KANA_RE = /[\u3040-\u309F\u30A0-\u30FF]/g;
@@ -470,7 +473,7 @@ export function buildGpuBuckets(works, maxPagesPerBucket = DEFAULT_MAX_PAGES_PER
 // ---------------------------------------------------------------------------
 
 /**
- * 将多篇已提取的作品源数据按字符预算与气泡数预算合并为紧凑超级批次
+ * 将多篇已提取的作品源数据按字符、气泡数与序列化 UTF-8 字节预算合并为紧凑超级批次
  * @param {Array<{ id: string, title: string, pages: Array<{ page: string, items: Array<{ id: number, dir: string, src: string }> }> }>} workSources
  */
 export function buildSuperBatches(
@@ -478,12 +481,17 @@ export function buildSuperBatches(
   {
     maxChars = DEFAULT_MAX_CHARS_PER_BATCH,
     maxRegions = DEFAULT_MAX_REGIONS_PER_BATCH,
+    maxBytes = DEFAULT_MAX_BYTES_PER_BATCH,
     startIndex = 1,
     glossaryTerms = {},
   } = {}
 ) {
   const charLimit = Math.max(500, Number(maxChars) || DEFAULT_MAX_CHARS_PER_BATCH);
   const regionLimit = Math.max(10, Number(maxRegions) || DEFAULT_MAX_REGIONS_PER_BATCH);
+  const rawMaxBytes = Number(maxBytes);
+  const byteLimit = (maxBytes === 0 || maxBytes === Infinity || rawMaxBytes === 0)
+    ? Infinity
+    : Math.max(1024, Number.isFinite(rawMaxBytes) && rawMaxBytes > 0 ? rawMaxBytes : DEFAULT_MAX_BYTES_PER_BATCH);
 
   const batches = [];
   const zeroRegionWorkIds = [];
@@ -496,16 +504,19 @@ export function buildSuperBatches(
     if (curWorks.length === 0) return;
     const seq = startIndex + batches.length;
     const batchId = `super_batch_${String(seq).padStart(3, '0')}`;
+    const payload = {
+      batchId,
+      glossary: glossaryTerms,
+      works: curWorks,
+    };
+    const bytes = Buffer.byteLength(serializeSuperBatchCompact(payload), 'utf8');
     batches.push({
       batchId,
       workIds: curWorks.map((x) => x.w),
       chars: curChars,
       regions: curRegions,
-      payload: {
-        batchId,
-        glossary: glossaryTerms,
-        works: curWorks,
-      },
+      bytes,
+      payload,
     });
     curWorks = [];
     curChars = 0;
@@ -536,16 +547,28 @@ export function buildSuperBatches(
       continue;
     }
 
-    // 严禁把同一话拆跨两个批次；超预算则先封口当前批
-    if (curWorks.length > 0 && (curChars + workChars > charLimit || curRegions + workRegions > regionLimit)) {
-      flush();
-    }
-
-    curWorks.push({
+    const workEntry = {
       w: String(ws.id),
       title: ws.title || String(ws.id),
       pages: compactPages,
-    });
+    };
+
+    // 严禁把同一话拆跨两个批次；超字符/气泡/UTF-8 字节预算则先封口当前批
+    let exceedsBytes = false;
+    if (curWorks.length > 0 && Number.isFinite(byteLimit)) {
+      const seq = startIndex + batches.length;
+      const previewPayload = {
+        batchId: `super_batch_${String(seq).padStart(3, '0')}`,
+        glossary: glossaryTerms,
+        works: [...curWorks, workEntry],
+      };
+      exceedsBytes = Buffer.byteLength(serializeSuperBatchCompact(previewPayload), 'utf8') > byteLimit;
+    }
+    if (curWorks.length > 0 && (curChars + workChars > charLimit || curRegions + workRegions > regionLimit || exceedsBytes)) {
+      flush();
+    }
+
+    curWorks.push(workEntry);
     curChars += workChars;
     curRegions += workRegions;
   }
@@ -562,6 +585,184 @@ export function buildSuperBatches(
 function countKana(text) {
   const m = String(text || '').match(KANA_RE);
   return m ? m.length : 0;
+}
+
+function normalizeTranslatedPageRegions(wid, pageName, rawRegions, errors) {
+  if (!Array.isArray(rawRegions) || rawRegions.length === 0) return rawRegions;
+  const first = rawRegions[0];
+  if (!Array.isArray(first) && (first === null || typeof first !== 'object')) {
+    return rawRegions;
+  }
+  const pageMap = {};
+  for (let i = 0; i < rawRegions.length; i++) {
+    const item = rawRegions[i];
+    let key;
+    let val;
+    if (Array.isArray(item)) {
+      if (item.length === 2) {
+        key = item[0];
+        val = item[1];
+      } else if (item.length >= 3) {
+        key = item[0];
+        val = item[2];
+      } else {
+        errors.push({
+          code: 'INVALID_REGION_ENTRY',
+          workId: wid,
+          page: pageName,
+          index: i,
+          message: `作品 ${wid} 页 ${pageName} 第 ${i} 项气泡元组格式无效`,
+        });
+        continue;
+      }
+    } else if (item && typeof item === 'object') {
+      key = item.id ?? item.regionId ?? item.i;
+      val = item.dst ?? item.translation ?? item.text ?? item.t;
+    } else {
+      errors.push({
+        code: 'INVALID_REGION_ENTRY',
+        workId: wid,
+        page: pageName,
+        index: i,
+        message: `作品 ${wid} 页 ${pageName} 第 ${i} 项气泡格式无效`,
+      });
+      continue;
+    }
+    if (key === undefined || key === null || String(key).trim() === '') {
+      errors.push({
+        code: 'INVALID_REGION_ENTRY',
+        workId: wid,
+        page: pageName,
+        index: i,
+        message: `作品 ${wid} 页 ${pageName} 第 ${i} 项缺少气泡 ID`,
+      });
+      continue;
+    }
+    const keyStr = String(key);
+    if (Object.prototype.hasOwnProperty.call(pageMap, keyStr)) {
+      errors.push({
+        code: 'DUPLICATE_REGION',
+        workId: wid,
+        page: pageName,
+        id: keyStr,
+        message: `作品 ${wid} 页 ${pageName} 存在重复气泡 ID ${keyStr}`,
+      });
+      continue;
+    }
+    pageMap[keyStr] = val;
+  }
+  return pageMap;
+}
+
+function normalizeTranslatedPagesArray(wid, rawPages, errors) {
+  if (!Array.isArray(rawPages) || rawPages.length === 0) return rawPages;
+  if (rawPages.every((pg) => Array.isArray(pg))) {
+    return rawPages;
+  }
+  const pagesMap = {};
+  for (let i = 0; i < rawPages.length; i++) {
+    const pg = rawPages[i];
+    if (!pg || typeof pg !== 'object' || Array.isArray(pg)) {
+      errors.push({
+        code: 'INVALID_PAGE_ENTRY',
+        workId: wid,
+        index: i,
+        message: `作品 ${wid} 第 ${i} 页译文条目格式无效`,
+      });
+      continue;
+    }
+    const pageName = pg.p ?? pg.page ?? pg.name ?? pg.filename;
+    if (typeof pageName !== 'string' || !pageName.trim()) {
+      errors.push({
+        code: 'INVALID_PAGE_ENTRY',
+        workId: wid,
+        index: i,
+        message: `作品 ${wid} 第 ${i} 页缺少页名字段 p/page`,
+      });
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(pagesMap, pageName)) {
+      errors.push({
+        code: 'DUPLICATE_PAGE',
+        workId: wid,
+        page: pageName,
+        message: `作品 ${wid} 存在重复页 ${pageName}`,
+      });
+      continue;
+    }
+    const rawRegions = pg.t ?? pg.regions ?? pg.texts ?? pg.translations;
+    pagesMap[pageName] = normalizeTranslatedPageRegions(wid, pageName, rawRegions, errors);
+  }
+  return pagesMap;
+}
+
+function normalizeTranslatedWorkEntry(wid, tw, errors) {
+  if (!tw || typeof tw !== 'object') return tw;
+  if (Array.isArray(tw)) {
+    return normalizeTranslatedPagesArray(wid, tw, errors);
+  }
+  if (Array.isArray(tw.pages)) {
+    return normalizeTranslatedPagesArray(wid, tw.pages, errors);
+  }
+  const out = {};
+  for (const [pageName, tp] of Object.entries(tw)) {
+    if (tp && typeof tp === 'object' && !Array.isArray(tp) && (Array.isArray(tp.t) || Array.isArray(tp.regions) || Array.isArray(tp.texts) || Array.isArray(tp.translations))) {
+      out[pageName] = normalizeTranslatedPageRegions(wid, pageName, tp.t ?? tp.regions ?? tp.texts ?? tp.translations, errors);
+    } else {
+      out[pageName] = normalizeTranslatedPageRegions(wid, pageName, tp, errors);
+    }
+  }
+  return out;
+}
+
+/**
+ * 归一化译文顶层 works 结构，兼容对象映射写法与源文件同款数组写法
+ */
+export function normalizeTranslatedWorks(rawWorks) {
+  const errors = [];
+  if (!rawWorks || typeof rawWorks !== 'object') {
+    return { works: null, errors };
+  }
+  if (Array.isArray(rawWorks)) {
+    const works = {};
+    for (let i = 0; i < rawWorks.length; i++) {
+      const entry = rawWorks[i];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        errors.push({
+          code: 'INVALID_WORK_ENTRY',
+          index: i,
+          message: `works 数组第 ${i} 项不是有效作品对象`,
+        });
+        continue;
+      }
+      const rawId = entry.w ?? entry.id ?? entry.workId;
+      if (rawId === undefined || rawId === null || String(rawId).trim() === '') {
+        errors.push({
+          code: 'INVALID_WORK_ENTRY',
+          index: i,
+          message: `works 数组第 ${i} 项缺少作品 ID 字段 w/id`,
+        });
+        continue;
+      }
+      const wid = String(rawId);
+      if (Object.prototype.hasOwnProperty.call(works, wid)) {
+        errors.push({
+          code: 'DUPLICATE_WORK',
+          workId: wid,
+          message: `works 数组中存在重复作品 ${wid}`,
+        });
+        continue;
+      }
+      const rawPages = entry.pages ?? entry.p;
+      works[wid] = normalizeTranslatedWorkEntry(wid, rawPages, errors);
+    }
+    return { works, errors };
+  }
+  const works = {};
+  for (const [wid, tw] of Object.entries(rawWorks)) {
+    works[wid] = normalizeTranslatedWorkEntry(wid, tw, errors);
+  }
+  return { works, errors };
 }
 
 /**
@@ -582,16 +783,18 @@ export function evaluateSuperBatchQa({ sourceBatch, translatedBatch, glossaryTer
     };
   }
 
-  const transWorks = translatedBatch.works;
+  const normalizedWorksResult = normalizeTranslatedWorks(translatedBatch.works);
+  const transWorks = normalizedWorksResult.works;
   if (!transWorks || typeof transWorks !== 'object') {
     return {
       ok: false,
       summary: { totalWorks: 0, totalRegions: 0, errorCount: 1, warningCount: 0 },
-      errors: [{ code: 'MISSING_WORKS', message: '译文 JSON 缺少顶层 works 映射对象' }],
+      errors: [{ code: 'MISSING_WORKS', message: '译文 JSON 缺少顶层 works 映射对象或作品数组' }],
       warnings: [],
       normalizedByWork,
     };
   }
+  errors.push(...normalizedWorksResult.errors);
 
   const glossaryPairs = Object.entries(glossaryTerms || {}).filter(
     ([k, v]) => typeof k === 'string' && k.trim().length >= 2 && typeof v === 'string' && v.trim().length > 0
@@ -1432,6 +1635,7 @@ async function cmdPlan(args, claimWriter) {
       maxPagesPerBucket: Number(args['max-pages-per-bucket'] || DEFAULT_MAX_PAGES_PER_BUCKET),
       maxCharsPerBatch: Number(args['max-chars'] || DEFAULT_MAX_CHARS_PER_BATCH),
       maxRegionsPerBatch: Number(args['max-regions'] || DEFAULT_MAX_REGIONS_PER_BATCH),
+      maxBytesPerBatch: args['max-bytes'] !== undefined ? Number(args['max-bytes']) : DEFAULT_MAX_BYTES_PER_BATCH,
       targetLang: String(args['target-lang'] || localCfg.targetLang || 'CHS').toUpperCase(),
     },
     works,
@@ -1955,6 +2159,9 @@ function runPackSuperStage(manifestPath, manifest, args = {}, { holdTail = false
   const repack = toBool(args.repack, false);
   const maxChars = Number(args['max-chars'] || manifest.settings?.maxCharsPerBatch || DEFAULT_MAX_CHARS_PER_BATCH);
   const maxRegions = Number(args['max-regions'] || manifest.settings?.maxRegionsPerBatch || DEFAULT_MAX_REGIONS_PER_BATCH);
+  const maxBytes = args['max-bytes'] !== undefined
+    ? Number(args['max-bytes'])
+    : (manifest.settings?.maxBytesPerBatch ?? DEFAULT_MAX_BYTES_PER_BATCH);
 
   if (repack) {
     for (const [bid, binfo] of Object.entries(manifest.superBatches || {})) {
@@ -2022,6 +2229,7 @@ function runPackSuperStage(manifestPath, manifest, args = {}, { holdTail = false
   const { batches, zeroRegionWorkIds } = buildSuperBatches(workSources, {
     maxChars,
     maxRegions,
+    maxBytes,
     startIndex,
     glossaryTerms: glossaryObj.terms,
   });
@@ -2056,6 +2264,7 @@ function runPackSuperStage(manifestPath, manifest, args = {}, { holdTail = false
       workIds: b.workIds,
       chars: b.chars,
       regions: b.regions,
+      bytes: b.bytes,
       sourcePath,
       translatedPath,
       qaPath,
@@ -2081,6 +2290,7 @@ function runPackSuperStage(manifestPath, manifest, args = {}, { holdTail = false
       worksCount: b.workIds.length,
       chars: b.chars,
       regions: b.regions,
+      bytes: b.bytes,
       sourcePath,
       translatedPath,
     });
@@ -3089,7 +3299,18 @@ function describeCoordinator(manifestPath, manifest) {
   };
 }
 
-function coordinatorEvent(manifestPath, manifest) {
+function estimateBatchRenderWaitProgress(manifest, batchId) {
+  const batch = manifest?.superBatches?.[batchId];
+  if (!batch) throw new Error('wait-window --batch 需要清单中已有的批次');
+  const workIds = new Set(batch.workIds);
+  const remainingPages = manifest.works
+    .filter((work) => work.status === 'translated' ||
+      (workIds.has(work.id) && ['packed', 'qa_rejected'].includes(work.status)))
+    .reduce((pages, work) => pages + (work.pageCount || 1), 0);
+  return { stage: 'render', remainingPages };
+}
+
+function coordinatorEvent(manifestPath, manifest, options = {}) {
   const state = manifest.coordinator;
   if (state?.state === 'done') {
     const diskCheck = inspectManifestRenderedIntegrity(manifest);
@@ -3157,16 +3378,41 @@ function coordinatorEvent(manifestPath, manifest) {
   const batch = nextPendingBatch(manifest);
   if (!batch || pendingSubmission(manifestPath, batch)) return null;
   const { batchId, sourcePath, translatedPath, regions } = batch;
+  const submitWaitMs = getOuterWaitMs(estimateBatchRenderWaitProgress(manifest, batchId));
   if (batch.status === 'qa_rejected') {
     const rejected = batch.rejectedSubmissions?.at(-1);
     const rejectedPath = rejected ? path.join(submissionDirectory(manifestPath, batch), rejected + '.json') : translatedPath;
-    return { event: 'qa_repair', batchId, sourcePath, translatedPath, qaPath: batch.qaPath, rejectedPath };
+    return {
+      event: 'qa_repair',
+      batchId,
+      sourcePath,
+      translatedPath,
+      qaPath: batch.qaPath,
+      rejectedPath,
+      submitWaitMs,
+      outputFormat: BATCH_OUTPUT_FORMAT_HINT,
+    };
   }
-  const ready = { event: 'batch_ready', batchId, sourcePath, translatedPath, regions, inlined: false };
+  const ready = {
+    event: 'batch_ready',
+    batchId,
+    sourcePath,
+    translatedPath,
+    regions,
+    submitWaitMs,
+    outputFormat: BATCH_OUTPUT_FORMAT_HINT,
+    inlined: false,
+  };
+  const maxInlineBytes = Number.isFinite(options.maxInlineBytes)
+    ? options.maxInlineBytes
+    : DEFAULT_MAX_INLINE_BATCH_BYTES;
   try {
     const source = fs.readFileSync(sourcePath, 'utf8');
-    if (source.length <= MAX_INLINE_BATCH_CHARS) {
-      return { ...ready, inlined: true, inlineSource: JSON.parse(source) };
+    if (maxInlineBytes > 0 && source.length <= MAX_INLINE_BATCH_CHARS) {
+      const candidate = { ...ready, inlined: true, inlineSource: JSON.parse(source) };
+      if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= maxInlineBytes) {
+        return candidate;
+      }
     }
   } catch (err) {
     ready.sourceError = err.message;
@@ -3182,11 +3428,21 @@ function readWaitMs(args, defaultMs = 0) {
   return waitMs;
 }
 
-async function cmdNext(manifestPath, waitMs) {
+function readInlineMaxBytes(args) {
+  const raw = args['inline-max-bytes'] ?? process.env.MANGA_INLINE_MAX_BYTES;
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_MAX_INLINE_BATCH_BYTES;
+  const bytes = Number(raw);
+  if (raw === true || !Number.isFinite(bytes) || bytes < 0) {
+    throw new Error('--inline-max-bytes 需要非负字节数（0 表示禁用内联）');
+  }
+  return Math.floor(bytes);
+}
+
+async function cmdNext(manifestPath, waitMs, options = {}) {
   const deadline = waitMs === 'auto' ? Infinity : Date.now() + waitMs;
   while (true) {
     const { absPath, manifest } = loadManifest(manifestPath);
-    const event = coordinatorEvent(absPath, manifest);
+    const event = coordinatorEvent(absPath, manifest, options);
     if (event) return event;
     const left = deadline - Date.now();
     if (left <= 0) return { event: 'waiting' };
@@ -3354,16 +3610,16 @@ function printHelp() {
   node batch-pipeline.mjs plan --id-file <编号清单路径> [--user <作者URL/UID>] [--range 1-30] [--out <根目录>]
   node batch-pipeline.mjs plan --local-dir <本地作者或多话目录> [--order asc|desc] [--max-works N]
 
-  node batch-pipeline.mjs start <plan 的来源参数或 --manifest manifest.json> [--wait-ms auto|N]
+  node batch-pipeline.mjs start <plan 的来源参数或 --manifest manifest.json> [--wait-ms auto|N] [--inline-max-bytes 9000]
   node batch-pipeline.mjs run --manifest <manifest.json> [--background]
-  node batch-pipeline.mjs next --manifest <manifest.json> [--wait-ms auto|N]
+  node batch-pipeline.mjs next --manifest <manifest.json> [--wait-ms auto|N] [--inline-max-bytes 9000]
   node batch-pipeline.mjs wait-window [--manifest <manifest.json>] [--batch <super_batch_NNN>]
-  node batch-pipeline.mjs submit --manifest <manifest.json> --batch <super_batch_NNN> [--translated <path|->] [--wait-ms auto|N]
+  node batch-pipeline.mjs submit --manifest <manifest.json> --batch <super_batch_NNN> [--translated <path|->] [--wait-ms auto|N] [--inline-max-bytes 9000]
 
-  node batch-pipeline.mjs prepare --manifest <manifest.json> [--max-pages-per-bucket 60] [--max-chars 12000] [--max-regions 450]
+  node batch-pipeline.mjs prepare --manifest <manifest.json> [--max-pages-per-bucket 60] [--max-chars 12000] [--max-regions 450] [--max-bytes 14500]
   node batch-pipeline.mjs fetch --manifest <manifest.json> [--delay-ms 1400] [--retry-failed]
   node batch-pipeline.mjs extract --manifest <manifest.json> [--max-pages-per-bucket 60] [--retry-failed]
-  node batch-pipeline.mjs pack-super --manifest <manifest.json> [--max-chars 12000] [--max-regions 450] [--repack]
+  node batch-pipeline.mjs pack-super --manifest <manifest.json> [--max-chars 12000] [--max-regions 450] [--max-bytes 14500] [--repack]
 
   node batch-pipeline.mjs qa-unpack --manifest <manifest.json> --batch <super_batch_001> [--translated <path>] [--force]
   node batch-pipeline.mjs render --manifest <manifest.json> [--max-pages-per-bucket 60] [--retry-failed]
@@ -3397,6 +3653,7 @@ async function main() {
       console.log(JSON.stringify(await cmdPlan(args, claimWriter), null, 2));
     } else if (cmd === 'start') {
       const waitMs = readWaitMs(args, 'auto');
+      const maxInlineBytes = readInlineMaxBytes(args);
       const startedAt = Date.now();
       let manifestPath = args.manifest;
       if (args.series || args.user || args['local-dir'] || args.artworks || args['id-file']) {
@@ -3407,7 +3664,7 @@ async function main() {
       if (!manifestPath) throw new Error('start 需要 plan 的来源参数或 --manifest');
       const { absPath } = await ensureCoordinatorRunning(manifestPath, { allowFromBlocked: true });
       const remaining = waitMs === 'auto' ? waitMs : Math.max(0, waitMs - (Date.now() - startedAt));
-      const event = await cmdNext(absPath, remaining);
+      const event = await cmdNext(absPath, remaining, { maxInlineBytes });
       console.log(JSON.stringify({ ...event, manifestPath: absPath }));
     } else if (cmd === 'run') {
       const result = background ? await startCoordinatorInBackground(args) : await runCoordinator(args);
@@ -3415,29 +3672,21 @@ async function main() {
       if (result.event === 'blocked') process.exitCode = 1;
     } else if (cmd === 'next') {
       const waitMs = readWaitMs(args);
+      const maxInlineBytes = readInlineMaxBytes(args);
       const autoRecover = toBool(args['auto-recover'], waitMs === 'auto');
       if (autoRecover) {
         await ensureCoordinatorRunning(args.manifest, { allowFromBlocked: false });
       }
-      console.log(JSON.stringify(await cmdNext(args.manifest, waitMs)));
+      console.log(JSON.stringify(await cmdNext(args.manifest, waitMs, { maxInlineBytes })));
     } else if (cmd === 'wait-window') {
       const { manifest } = args.manifest ? loadManifest(args.manifest) : {};
-      let progress;
-      if (args.batch) {
-        const batch = manifest?.superBatches?.[args.batch];
-        if (!batch) throw new Error('wait-window --batch 需要清单中已有的批次');
-        const workIds = new Set(batch.workIds);
-        const remainingPages = manifest.works
-          .filter(work => work.status === 'translated' ||
-            (workIds.has(work.id) && ['packed', 'qa_rejected'].includes(work.status)))
-          .reduce((pages, work) => pages + (work.pageCount || 1), 0);
-        progress = { stage: 'render', remainingPages };
-      } else {
-        progress = manifest ? observeWaitProgress(manifest) : { stage: 'catalog' };
-      }
+      const progress = args.batch
+        ? estimateBatchRenderWaitProgress(manifest, args.batch)
+        : (manifest ? observeWaitProgress(manifest) : { stage: 'catalog' });
       console.log(JSON.stringify({ stage: progress.stage, outerWaitMs: getOuterWaitMs(progress) }));
     } else if (cmd === 'submit') {
       const waitMs = readWaitMs(args);
+      const maxInlineBytes = readInlineMaxBytes(args);
       const submission = cmdSubmit(args);
       if (args['wait-ms'] !== undefined) {
         const autoRecover = toBool(args['auto-recover'], waitMs === 'auto');
@@ -3445,7 +3694,7 @@ async function main() {
           await ensureCoordinatorRunning(args.manifest, { allowFromBlocked: false });
         }
       }
-      const event = args['wait-ms'] === undefined ? null : await cmdNext(args.manifest, waitMs);
+      const event = args['wait-ms'] === undefined ? null : await cmdNext(args.manifest, waitMs, { maxInlineBytes });
       console.log(JSON.stringify(event ? { ...event, submission } : submission));
     } else if (cmd === 'fetch') {
       const { absPath, manifest } = loadManifest(args.manifest);
