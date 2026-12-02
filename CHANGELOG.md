@@ -4,6 +4,23 @@
 
 ---
 
+## [1.6.1] - 2026-12-02
+
+### 优化与修复
+- **Antigravity / Codex 专项省配额与防截断优化（`batch-pipeline.mjs`）**：
+  - 默认超级批次打包上限新增 **14.5 KB UTF-8** 字节约束（支持 `--max-bytes`），避免触发宿主 16 KB 读文件截断。
+  - `batch_ready` / `qa_repair` 事件内联上限改为按完整事件 JSON **9 KB UTF-8** 判定（支持 `--inline-max-bytes` 与 `MANGA_INLINE_MAX_BYTES`，Codex 可设为 `24000`，`0` 禁用），彻底避开 Antigravity 10 KB 终端输出截断。
+  - `batch_ready` / `qa_repair` 事件直接附带动态软上限 `submitWaitMs` 与紧凑译文格式提示 `outputFormat`，减少提交前的额外等待估算轮次。
+  - `submit` / QA 门禁原生兼容源文件同款 `works` 数组译文与半混合写法（`normalizeTranslatedWorks`），避免因结构差异引发整批返工，同时保留重复/缺项/多气泡/假名残留拦截。
+- **技能文档瘦身与跨端指引（`SKILL.md` & `README.md`）**：
+  - 将 [SKILL.md](skills/manga-translate/SKILL.md) 精简至 ~10 KB 常驻体积，低频配置、Codex 等待样板与排错指南拆至按需读取的 [references/advanced-and-troubleshooting.md](skills/manga-translate/references/advanced-and-troubleshooting.md)。
+  - 补充 Antigravity 沙盒隔离与动态等待指引，避免目录/环境变量探测误触安全策略或触发多余轮询。
+  - 在 [README.md](README.md) 顶部明确标注当前仅针对 **Antigravity** 与 **OpenAI Codex** 做了专项省配额优化，推荐优先使用这两端（`dsh` / Claude Code 虽可运行但可能消耗更多 Token）。
+- **离线回归测试（`test-batch.mjs`）**：
+  - 补充 14.5 KB 字节拆批、`submitWaitMs`、`outputFormat`、9 KB / `--inline-max-bytes` 内联边界及数组译文 QA 门禁回归用例。
+
+---
+
 ## [1.6.0] - 2026-12-02
 
 ### 新增
